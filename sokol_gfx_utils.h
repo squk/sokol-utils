@@ -125,6 +125,28 @@ SOKOL_GFX_UTILS_API_DECL int sg_gpu_pass_timings_poll(sg_gpu_pass_timing* timing
    one reading with their own profiler clock to place pass timings on it. */
 SOKOL_GFX_UTILS_API_DECL uint64_t sg_gpu_pass_timings_clock_ns(void);
 
+#if defined(SOKOL_METAL)
+/* Metal pipeline compiles; see the comment in the implementation. Call on the
+   thread that calls sg_make_pipeline. */
+
+/* Lets render pipeline creates on this thread compile in the background. */
+SOKOL_GFX_UTILS_API_DECL void sgu_mtl_set_pipeline_async(bool allowed);
+/* True when the last render pipeline create on this thread started a background compile. */
+SOKOL_GFX_UTILS_API_DECL bool sgu_mtl_pipeline_create_pending(void);
+/* Hands over archive bytes saved by an earlier run. Call right after sg_setup, before the
+   first pipeline; once the archive exists the bytes are ignored. Copies the bytes. */
+SOKOL_GFX_UTILS_API_DECL void sgu_mtl_set_pipeline_cache_data(const void* data, size_t size);
+/* Returns the archive's size in bytes; copies up to capacity bytes when out is not null.
+   Pass null first to size, then call again to copy; the bytes are serialized once per pair. 0 on failure. */
+SOKOL_GFX_UTILS_API_DECL size_t sgu_mtl_get_pipeline_cache_data(void* out, size_t capacity);
+/* Writes device name, OS version and registry id, joined with '|', as a C string.
+   Returns its length, or 0 without a device. Pass null to size. */
+SOKOL_GFX_UTILS_API_DECL int sgu_mtl_pipeline_cache_identity(char* out, size_t capacity);
+/* Waits for queued archive adds, then releases the archive and its queue. Call after the last
+   sgu_mtl_get_pipeline_cache_data and before sg_shutdown. */
+SOKOL_GFX_UTILS_API_DECL void sgu_mtl_shutdown_pipeline_cache(void);
+#endif
+
 /* Native receipts for sg_commit_tracked. These APIs run on the graphics
    context's owning thread, outside passes. A receipt covers preceding work
    submitted by this tracked commit on Sokol's queue/context; it does not prove
@@ -712,6 +734,40 @@ SOKOL_GFX_UTILS_API_DECL void sg_aliasing_heap_acquire_buffer(sg_buffer buffer);
 SOKOL_GFX_UTILS_API_DECL bool sg_memoryless_supported(void);
 SOKOL_GFX_UTILS_API_DECL sg_image sg_make_memoryless_image(const sg_image_desc* desc);
 
+/* Vulkan pipeline cache and background pipeline compiles. Needs a C++
+   implementation; in C, and on other backends, these do nothing.
+   Sokol creates pipelines with no VkPipelineCache and waits for the driver.
+   To use these, redirect the Vulkan calls before including sokol_gfx.h:
+   forward declare _sgu_vk_create_graphics_pipelines and
+   _sgu_vk_create_compute_pipelines (the vkCreate*Pipelines signatures, static),
+   then #define vkCreateGraphicsPipelines and vkCreateComputePipelines to them.
+   Call all of these on the thread that calls sg_make_pipeline. */
+
+/* While set, sg_make_pipeline may start a compile on a worker thread and
+   return a FAILED pipeline at once. The first request for a pipeline starts the
+   compile; a later request with the same state returns the finished pipeline.
+   Setting it also clears the pending result. Clear it after the call. */
+SOKOL_GFX_UTILS_API_DECL void sgu_vk_set_pipeline_async(bool allowed);
+/* Call before sg_shutdown, after the last cache save. Waits for running
+   compiles, joins the workers, destroys finished pipelines no caller took and
+   the VkPipelineCache, and resets state so a later sg_setup starts fresh. */
+SOKOL_GFX_UTILS_API_DECL void sgu_vk_shutdown_pipeline_cache(void);
+/* True when the last sg_make_pipeline failed only because its background
+   compile has not finished. Destroy that handle and try again later. */
+SOKOL_GFX_UTILS_API_DECL bool sgu_vk_pipeline_create_pending(void);
+/* Gives the cache bytes saved by an earlier run. Copies them. Call after
+   sg_setup and before the first pipeline. Bytes made for another device or
+   driver are dropped. */
+SOKOL_GFX_UTILS_API_DECL void sgu_vk_set_pipeline_cache_data(const void* data, size_t size);
+/* Copies the cache contents to out, up to capacity bytes, and returns the size
+   needed. With out null, only returns the size. Returns 0 when there is no cache. */
+SOKOL_GFX_UTILS_API_DECL size_t sgu_vk_get_pipeline_cache_data(void* out, size_t capacity);
+/* Writes a text identity of vendor, device, driver version and cache UUID to
+   out (null-terminated, cut to capacity). Returns the length it needs, not
+   counting the terminator; 0 when there is no device. Saved cache bytes match
+   only while it stays the same. */
+SOKOL_GFX_UTILS_API_DECL int sgu_vk_pipeline_cache_identity(char* out, size_t capacity);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
@@ -760,6 +816,580 @@ SOKOL_API_IMPL void sg_async_compute_note_graphics(void) {
 #endif
 
 #if defined(SOKOL_VULKAN)
+/* Pipeline creation wrappers. The user redirects vkCreateGraphicsPipelines and
+   vkCreateComputePipelines to these (see the public declarations), so they see
+   sokol's own calls and this file's. They
+    - pass one process-wide VkPipelineCache in place of the null cache sokol
+      uses; the caller saves and reloads its bytes between runs;
+    - compile on worker threads while sgu_vk_set_pipeline_async(true) holds: the
+      first request starts the compile and fails with the pending flag set; a
+      later request with the same state returns the finished VkPipeline. Each
+      VkPipeline is handed out once, because sokol destroys what it receives.
+   A create that cannot be copied (an unknown pNext) runs synchronously.
+   The real calls need the names unredirected, so the macros are pushed and
+   removed here, then restored after the definitions. */
+#pragma push_macro("vkCreateGraphicsPipelines")
+#pragma push_macro("vkCreateComputePipelines")
+#undef vkCreateGraphicsPipelines
+#undef vkCreateComputePipelines
+
+#if defined(__cplusplus)
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+static thread_local bool _sgu_vk_pipeline_async = false;
+static thread_local bool _sgu_vk_pipeline_pending = false;
+
+static std::mutex _sgu_vk_pipeline_mutex;
+static std::condition_variable _sgu_vk_pipeline_done;
+static VkPipelineCache _sgu_vk_pipeline_cache = VK_NULL_HANDLE;
+static VkDevice _sgu_vk_pipeline_cache_device = VK_NULL_HANDLE;
+static std::vector<uint8_t> _sgu_vk_pipeline_cache_initial;
+
+struct _sgu_vk_pipeline_entry_t {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult result = VK_SUCCESS;
+    bool finished = false;
+};
+static std::map<std::string, _sgu_vk_pipeline_entry_t> _sgu_vk_pipeline_entries;
+
+/* Fixed worker pool, started on first use. Joined at static destruction. */
+class _sgu_vk_pipeline_workers_t {
+public:
+    ~_sgu_vk_pipeline_workers_t() {
+        shutdown();
+    }
+    /* Runs queued tasks to the end, joins the threads, and allows a restart. */
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (auto& thread : threads_) {
+            thread.join();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        threads_.clear();
+        stop_ = false;
+    }
+    void submit(std::function<void()> task) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (threads_.empty()) {
+            const unsigned count = std::max(1u, std::thread::hardware_concurrency() / 2);
+            for (unsigned i = 0; i < count; ++i) {
+                threads_.emplace_back([this] { run(); });
+            }
+        }
+        tasks_.push_back(std::move(task));
+        wake_.notify_one();
+    }
+private:
+    void run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
+                if (tasks_.empty()) {
+                    return;
+                }
+                task = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            task();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<std::function<void()>> tasks_;
+    std::vector<std::thread> threads_;
+    bool stop_ = false;
+};
+static _sgu_vk_pipeline_workers_t& _sgu_vk_pipeline_workers(void) {
+    static _sgu_vk_pipeline_workers_t workers;
+    return workers;
+}
+
+static bool _sgu_vk_cache_header_matches(const std::vector<uint8_t>& data) {
+    if (data.size() < sizeof(VkPipelineCacheHeaderVersionOne)) {
+        return false;
+    }
+    VkPipelineCacheHeaderVersionOne header;
+    memcpy(&header, data.data(), sizeof(header));
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(_sg.vk.phys_dev, &props);
+    return header.headerSize >= sizeof(header) &&
+           header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           header.vendorID == props.vendorID && header.deviceID == props.deviceID &&
+           memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+}
+
+/* Caller holds _sgu_vk_pipeline_mutex. */
+static VkPipelineCache _sgu_vk_get_pipeline_cache(VkDevice device) {
+    if (_sgu_vk_pipeline_cache && _sgu_vk_pipeline_cache_device == device) {
+        return _sgu_vk_pipeline_cache;
+    }
+    VkPipelineCacheCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    if (!_sgu_vk_pipeline_cache_initial.empty() && _sgu_vk_cache_header_matches(_sgu_vk_pipeline_cache_initial)) {
+        info.initialDataSize = _sgu_vk_pipeline_cache_initial.size();
+        info.pInitialData = _sgu_vk_pipeline_cache_initial.data();
+        if (vkCreatePipelineCache(device, &info, nullptr, &cache) != VK_SUCCESS) {
+            cache = VK_NULL_HANDLE;
+        }
+    }
+    if (!cache) {
+        info.initialDataSize = 0;
+        info.pInitialData = nullptr;
+        if (vkCreatePipelineCache(device, &info, nullptr, &cache) != VK_SUCCESS) {
+            cache = VK_NULL_HANDLE;
+        }
+    }
+    _sgu_vk_pipeline_cache_initial.clear();
+    _sgu_vk_pipeline_cache_initial.shrink_to_fit();
+    _sgu_vk_pipeline_cache = cache;
+    _sgu_vk_pipeline_cache_device = device;
+    return cache;
+}
+
+static VkPipelineCache _sgu_vk_cache_for(VkDevice device, VkPipelineCache requested) {
+    if (requested != VK_NULL_HANDLE) {
+        return requested;
+    }
+    std::lock_guard<std::mutex> lock(_sgu_vk_pipeline_mutex);
+    return _sgu_vk_get_pipeline_cache(device);
+}
+
+template <class T>
+static void _sgu_vk_key_put(std::string& key, const T& value) {
+    key.append(reinterpret_cast<const char*>(&value), sizeof(T));
+}
+template <class T>
+static void _sgu_vk_key_put_array(std::string& key, const std::vector<T>& values) {
+    _sgu_vk_key_put(key, uint64_t(values.size()));
+    if (!values.empty()) {
+        key.append(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(T));
+    }
+}
+
+/* Copies a state struct that has no pNext. Returns false on an unknown chain. */
+template <class T>
+static bool _sgu_vk_take_state(const T* src, T& dst, const T*& out) {
+    out = nullptr;
+    if (!src) {
+        return true;
+    }
+    if (src->pNext) {
+        return false;
+    }
+    memcpy(&dst, src, sizeof(T));
+    out = &dst;
+    return true;
+}
+
+/* Owns everything a VkGraphicsPipelineCreateInfo points to. Held by
+   shared_ptr and never moved, since the internal pointers refer into it. */
+struct _sgu_vk_owned_graphics_t {
+    VkGraphicsPipelineCreateInfo info = {};
+    VkPipelineRenderingCreateInfo rendering = {};
+    std::vector<VkFormat> formats;
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    std::vector<std::string> names;
+    VkPipelineVertexInputStateCreateInfo vertex_input = {};
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
+    VkPipelineViewportStateCreateInfo viewport = {};
+    VkPipelineRasterizationStateCreateInfo rasterization = {};
+    VkPipelineMultisampleStateCreateInfo multisample = {};
+    std::vector<VkSampleMask> sample_mask;
+    VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
+    VkPipelineColorBlendStateCreateInfo color_blend = {};
+    std::vector<VkPipelineColorBlendAttachmentState> blend_attachments;
+    VkPipelineDynamicStateCreateInfo dynamic = {};
+    std::vector<VkDynamicState> dynamic_states;
+};
+
+/* Deep-copies src and builds the key from values. Handles the one pNext sokol
+   chains, VkPipelineRenderingCreateInfo. Returns false when src uses anything
+   else, so the caller creates synchronously. */
+static bool _sgu_vk_copy_graphics(const VkGraphicsPipelineCreateInfo& src, _sgu_vk_owned_graphics_t& o, std::string& key) {
+    if (src.pTessellationState || src.pNext == nullptr || src.stageCount > 8) {
+        return false;
+    }
+    const VkPipelineRenderingCreateInfo* rendering = (const VkPipelineRenderingCreateInfo*)src.pNext;
+    if (rendering->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO || rendering->pNext) {
+        return false;
+    }
+    memcpy(&o.info, &src, sizeof(src));
+    memcpy(&o.rendering, rendering, sizeof(*rendering));
+    o.formats.assign(rendering->pColorAttachmentFormats, rendering->pColorAttachmentFormats + rendering->colorAttachmentCount);
+
+    o.names.reserve(src.stageCount);
+    for (uint32_t i = 0; i < src.stageCount; ++i) {
+        const VkPipelineShaderStageCreateInfo& stage = src.pStages[i];
+        if (stage.pNext || stage.pSpecializationInfo) {
+            return false;
+        }
+        o.stages.push_back(stage);
+        o.names.emplace_back(stage.pName ? stage.pName : "");
+    }
+
+    const VkPipelineVertexInputStateCreateInfo* vi = nullptr;
+    const VkPipelineInputAssemblyStateCreateInfo* ia = nullptr;
+    const VkPipelineViewportStateCreateInfo* vp = nullptr;
+    const VkPipelineRasterizationStateCreateInfo* rs = nullptr;
+    const VkPipelineMultisampleStateCreateInfo* ms = nullptr;
+    const VkPipelineDepthStencilStateCreateInfo* ds = nullptr;
+    const VkPipelineColorBlendStateCreateInfo* cb = nullptr;
+    const VkPipelineDynamicStateCreateInfo* dyn = nullptr;
+    if (!_sgu_vk_take_state(src.pVertexInputState, o.vertex_input, vi) ||
+        !_sgu_vk_take_state(src.pInputAssemblyState, o.input_assembly, ia) ||
+        !_sgu_vk_take_state(src.pViewportState, o.viewport, vp) ||
+        !_sgu_vk_take_state(src.pRasterizationState, o.rasterization, rs) ||
+        !_sgu_vk_take_state(src.pMultisampleState, o.multisample, ms) ||
+        !_sgu_vk_take_state(src.pDepthStencilState, o.depth_stencil, ds) ||
+        !_sgu_vk_take_state(src.pColorBlendState, o.color_blend, cb) ||
+        !_sgu_vk_take_state(src.pDynamicState, o.dynamic, dyn)) {
+        return false;
+    }
+    /* Sokol sets only the viewport and scissor counts; both are dynamic. */
+    if (vp && (vp->pViewports || vp->pScissors)) {
+        return false;
+    }
+    if (vi) {
+        o.bindings.assign(vi->pVertexBindingDescriptions, vi->pVertexBindingDescriptions + vi->vertexBindingDescriptionCount);
+        o.attributes.assign(vi->pVertexAttributeDescriptions, vi->pVertexAttributeDescriptions + vi->vertexAttributeDescriptionCount);
+    }
+    if (ms && ms->pSampleMask) {
+        const uint32_t words = ((uint32_t)ms->rasterizationSamples + 31) / 32;
+        o.sample_mask.assign(ms->pSampleMask, ms->pSampleMask + words);
+    }
+    if (cb) {
+        o.blend_attachments.assign(cb->pAttachments, cb->pAttachments + cb->attachmentCount);
+    }
+    if (dyn) {
+        o.dynamic_states.assign(dyn->pDynamicStates, dyn->pDynamicStates + dyn->dynamicStateCount);
+    }
+
+    /* Fix up pointers in the copy. */
+    o.rendering.pColorAttachmentFormats = o.formats.empty() ? nullptr : o.formats.data();
+    o.info.pNext = &o.rendering;
+    for (size_t i = 0; i < o.stages.size(); ++i) {
+        o.stages[i].pName = o.names[i].c_str();
+    }
+    o.info.pStages = o.stages.empty() ? nullptr : o.stages.data();
+    if (vi) {
+        o.vertex_input.pVertexBindingDescriptions = o.bindings.empty() ? nullptr : o.bindings.data();
+        o.vertex_input.pVertexAttributeDescriptions = o.attributes.empty() ? nullptr : o.attributes.data();
+    }
+    if (ms && ms->pSampleMask) {
+        o.multisample.pSampleMask = o.sample_mask.data();
+    }
+    if (cb) {
+        o.color_blend.pAttachments = o.blend_attachments.empty() ? nullptr : o.blend_attachments.data();
+    }
+    if (dyn) {
+        o.dynamic.pDynamicStates = o.dynamic_states.empty() ? nullptr : o.dynamic_states.data();
+    }
+    o.info.pVertexInputState = vi ? &o.vertex_input : nullptr;
+    o.info.pInputAssemblyState = ia;
+    o.info.pViewportState = vp;
+    o.info.pRasterizationState = rs;
+    o.info.pMultisampleState = ms;
+    o.info.pDepthStencilState = ds;
+    o.info.pColorBlendState = cb;
+    o.info.pDynamicState = dyn;
+
+    /* Key from values. Each struct is copied and its pointers zeroed first. */
+    key.clear();
+    key.push_back('G');
+    {
+        VkGraphicsPipelineCreateInfo c = o.info;
+        c.pNext = nullptr; c.pStages = nullptr; c.pVertexInputState = nullptr; c.pInputAssemblyState = nullptr;
+        c.pViewportState = nullptr; c.pRasterizationState = nullptr; c.pMultisampleState = nullptr;
+        c.pDepthStencilState = nullptr; c.pColorBlendState = nullptr; c.pDynamicState = nullptr;
+        _sgu_vk_key_put(key, c);
+    }
+    {
+        VkPipelineRenderingCreateInfo c = o.rendering;
+        c.pColorAttachmentFormats = nullptr;
+        _sgu_vk_key_put(key, c);
+        _sgu_vk_key_put_array(key, o.formats);
+    }
+    for (size_t i = 0; i < o.stages.size(); ++i) {
+        VkPipelineShaderStageCreateInfo c = o.stages[i];
+        c.pName = nullptr;
+        _sgu_vk_key_put(key, c);
+        key.append(o.names[i]);
+        key.push_back('\0');
+    }
+    _sgu_vk_key_put(key, (uint8_t)((vi != nullptr) | (ia != nullptr) << 1 | (vp != nullptr) << 2 | (rs != nullptr) << 3 |
+                                   (ms != nullptr) << 4 | (ds != nullptr) << 5 | (cb != nullptr) << 6 | (dyn != nullptr) << 7));
+    if (vi) {
+        VkPipelineVertexInputStateCreateInfo c = o.vertex_input;
+        c.pVertexBindingDescriptions = nullptr;
+        c.pVertexAttributeDescriptions = nullptr;
+        _sgu_vk_key_put(key, c);
+        _sgu_vk_key_put_array(key, o.bindings);
+        _sgu_vk_key_put_array(key, o.attributes);
+    }
+    if (ia) { _sgu_vk_key_put(key, o.input_assembly); }
+    if (vp) { _sgu_vk_key_put(key, o.viewport); }
+    if (rs) { _sgu_vk_key_put(key, o.rasterization); }
+    if (ms) {
+        VkPipelineMultisampleStateCreateInfo c = o.multisample;
+        c.pSampleMask = nullptr;
+        _sgu_vk_key_put(key, c);
+        _sgu_vk_key_put_array(key, o.sample_mask);
+    }
+    if (ds) { _sgu_vk_key_put(key, o.depth_stencil); }
+    if (cb) {
+        VkPipelineColorBlendStateCreateInfo c = o.color_blend;
+        c.pAttachments = nullptr;
+        _sgu_vk_key_put(key, c);
+        _sgu_vk_key_put_array(key, o.blend_attachments);
+    }
+    if (dyn) {
+        VkPipelineDynamicStateCreateInfo c = o.dynamic;
+        c.pDynamicStates = nullptr;
+        _sgu_vk_key_put(key, c);
+        _sgu_vk_key_put_array(key, o.dynamic_states);
+    }
+    return true;
+}
+
+/* Single-stage compute create info; the entry name is copied into the owner. */
+struct _sgu_vk_owned_compute_t {
+    VkComputePipelineCreateInfo info = {};
+    std::string name;
+};
+
+static bool _sgu_vk_copy_compute(const VkComputePipelineCreateInfo& src, _sgu_vk_owned_compute_t& o, std::string& key) {
+    if (src.pNext || src.stage.pNext || src.stage.pSpecializationInfo) {
+        return false;
+    }
+    memcpy(&o.info, &src, sizeof(src));
+    o.name = src.stage.pName ? src.stage.pName : "";
+    o.info.stage.pName = o.name.c_str();
+    key.clear();
+    key.push_back('C');
+    VkComputePipelineCreateInfo c = o.info;
+    c.stage.pName = nullptr;
+    _sgu_vk_key_put(key, c);
+    key.append(o.name);
+    key.push_back('\0');
+    return true;
+}
+
+/* Applies the async rules to key. Returns true when it decided the result
+   (stored in *result and *pipeline); false when the caller must create
+   synchronously. start runs outside the lock and queues the worker task. */
+template <class Start>
+static bool _sgu_vk_async_lookup(const std::string& key, bool async, VkResult* result, VkPipeline* pipeline, Start start) {
+    std::unique_lock<std::mutex> lock(_sgu_vk_pipeline_mutex);
+    auto found = _sgu_vk_pipeline_entries.find(key);
+    if (found == _sgu_vk_pipeline_entries.end()) {
+        if (!async) {
+            return false;
+        }
+        _sgu_vk_pipeline_entries[key];
+        lock.unlock();
+        start();
+        _sgu_vk_pipeline_pending = true;
+        *result = VK_ERROR_UNKNOWN;
+        return true;
+    }
+    if (!found->second.finished) {
+        if (async) {
+            _sgu_vk_pipeline_pending = true;
+            *result = VK_ERROR_UNKNOWN;
+            return true;
+        }
+        _sgu_vk_pipeline_done.wait(lock, [&] { return _sgu_vk_pipeline_entries.find(key)->second.finished; });
+        found = _sgu_vk_pipeline_entries.find(key);
+    }
+    *result = found->second.result;
+    *pipeline = found->second.pipeline;
+    _sgu_vk_pipeline_entries.erase(found);
+    return true;
+}
+
+static void _sgu_vk_finish_entry(const std::string& key, VkResult result, VkPipeline pipeline) {
+    {
+        std::lock_guard<std::mutex> lock(_sgu_vk_pipeline_mutex);
+        _sgu_vk_pipeline_entry_t& entry = _sgu_vk_pipeline_entries[key];
+        entry.result = result;
+        entry.pipeline = pipeline;
+        entry.finished = true;
+    }
+    _sgu_vk_pipeline_done.notify_all();
+}
+
+static VkResult _sgu_vk_create_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+    const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    _sgu_vk_pipeline_pending = false;
+    cache = _sgu_vk_cache_for(device, cache);
+    if (count == 1) {
+        auto owned = std::make_shared<_sgu_vk_owned_graphics_t>();
+        std::string key;
+        if (_sgu_vk_copy_graphics(infos[0], *owned, key)) {
+            VkResult result = VK_SUCCESS;
+            const bool handled = _sgu_vk_async_lookup(key, _sgu_vk_pipeline_async, &result, &pipelines[0], [&] {
+                _sgu_vk_pipeline_workers().submit([device, cache, owned, key] {
+                    VkPipeline pipeline = VK_NULL_HANDLE;
+                    const VkResult res = vkCreateGraphicsPipelines(device, cache, 1, &owned->info, nullptr, &pipeline);
+                    _sgu_vk_finish_entry(key, res, res == VK_SUCCESS ? pipeline : VK_NULL_HANDLE);
+                });
+            });
+            if (handled) {
+                return result;
+            }
+        }
+    }
+    return vkCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+}
+
+static VkResult _sgu_vk_create_compute_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+    const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    _sgu_vk_pipeline_pending = false;
+    cache = _sgu_vk_cache_for(device, cache);
+    if (count == 1) {
+        auto owned = std::make_shared<_sgu_vk_owned_compute_t>();
+        std::string key;
+        if (_sgu_vk_copy_compute(infos[0], *owned, key)) {
+            VkResult result = VK_SUCCESS;
+            const bool handled = _sgu_vk_async_lookup(key, _sgu_vk_pipeline_async, &result, &pipelines[0], [&] {
+                _sgu_vk_pipeline_workers().submit([device, cache, owned, key] {
+                    VkPipeline pipeline = VK_NULL_HANDLE;
+                    const VkResult res = vkCreateComputePipelines(device, cache, 1, &owned->info, nullptr, &pipeline);
+                    _sgu_vk_finish_entry(key, res, res == VK_SUCCESS ? pipeline : VK_NULL_HANDLE);
+                });
+            });
+            if (handled) {
+                return result;
+            }
+        }
+    }
+    return vkCreateComputePipelines(device, cache, count, infos, allocator, pipelines);
+}
+
+SOKOL_API_IMPL void sgu_vk_shutdown_pipeline_cache(void) {
+    _sgu_vk_pipeline_workers().shutdown();
+    std::lock_guard<std::mutex> lock(_sgu_vk_pipeline_mutex);
+    const VkDevice device = _sgu_vk_pipeline_cache_device ? _sgu_vk_pipeline_cache_device : _sg.vk.dev;
+    for (auto& item : _sgu_vk_pipeline_entries) {
+        if (item.second.pipeline && device) {
+            vkDestroyPipeline(device, item.second.pipeline, nullptr);
+        }
+    }
+    _sgu_vk_pipeline_entries.clear();
+    if (_sgu_vk_pipeline_cache) {
+        vkDestroyPipelineCache(_sgu_vk_pipeline_cache_device, _sgu_vk_pipeline_cache, nullptr);
+    }
+    _sgu_vk_pipeline_cache = VK_NULL_HANDLE;
+    _sgu_vk_pipeline_cache_device = VK_NULL_HANDLE;
+    _sgu_vk_pipeline_cache_initial.clear();
+    _sgu_vk_pipeline_async = false;
+    _sgu_vk_pipeline_pending = false;
+}
+
+SOKOL_API_IMPL void sgu_vk_set_pipeline_async(bool allowed) {
+    _sgu_vk_pipeline_async = allowed;
+    if (allowed) {
+        _sgu_vk_pipeline_pending = false;
+    }
+}
+
+SOKOL_API_IMPL bool sgu_vk_pipeline_create_pending(void) {
+    return _sgu_vk_pipeline_pending;
+}
+
+SOKOL_API_IMPL void sgu_vk_set_pipeline_cache_data(const void* data, size_t size) {
+    std::lock_guard<std::mutex> lock(_sgu_vk_pipeline_mutex);
+    const uint8_t* bytes = (const uint8_t*)data;
+    _sgu_vk_pipeline_cache_initial.assign(bytes, bytes + (data ? size : 0));
+}
+
+SOKOL_API_IMPL size_t sgu_vk_get_pipeline_cache_data(void* out, size_t capacity) {
+    std::lock_guard<std::mutex> lock(_sgu_vk_pipeline_mutex);
+    if (!_sg.valid || !_sgu_vk_pipeline_cache) {
+        return 0;
+    }
+    size_t size = 0;
+    if (vkGetPipelineCacheData(_sgu_vk_pipeline_cache_device, _sgu_vk_pipeline_cache, &size, nullptr) != VK_SUCCESS) {
+        return 0;
+    }
+    if (!out) {
+        return size;
+    }
+    std::vector<uint8_t> data(size);
+    const VkResult res = vkGetPipelineCacheData(_sgu_vk_pipeline_cache_device, _sgu_vk_pipeline_cache, &size, data.data());
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        return 0;
+    }
+    memcpy(out, data.data(), size < capacity ? size : capacity);
+    return size;
+}
+
+SOKOL_API_IMPL int sgu_vk_pipeline_cache_identity(char* out, size_t capacity) {
+    if (!_sg.valid || !_sg.vk.phys_dev) {
+        return 0;
+    }
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(_sg.vk.phys_dev, &props);
+    char text[160];
+    int length = snprintf(text, sizeof(text), "vk-%x-%x-%x-", props.vendorID, props.deviceID, props.driverVersion);
+    for (int i = 0; i < VK_UUID_SIZE; ++i) {
+        length += snprintf(text + length, sizeof(text) - (size_t)length, "%02x", props.pipelineCacheUUID[i]);
+    }
+    if (out && capacity > 0) {
+        const size_t n = (size_t)length < capacity - 1 ? (size_t)length : capacity - 1;
+        memcpy(out, text, n);
+        out[n] = 0;
+    }
+    return length;
+}
+
+#else /* !__cplusplus */
+
+/* C builds have no worker threads or map: the wrappers pass the call through. */
+static VkResult _sgu_vk_create_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+    const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    return vkCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+}
+static VkResult _sgu_vk_create_compute_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+    const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    return vkCreateComputePipelines(device, cache, count, infos, allocator, pipelines);
+}
+SOKOL_API_IMPL void sgu_vk_shutdown_pipeline_cache(void) {}
+SOKOL_API_IMPL void sgu_vk_set_pipeline_async(bool allowed) { (void)allowed; }
+SOKOL_API_IMPL bool sgu_vk_pipeline_create_pending(void) { return false; }
+SOKOL_API_IMPL void sgu_vk_set_pipeline_cache_data(const void* data, size_t size) { (void)data; (void)size; }
+SOKOL_API_IMPL size_t sgu_vk_get_pipeline_cache_data(void* out, size_t capacity) { (void)out; (void)capacity; return 0; }
+SOKOL_API_IMPL int sgu_vk_pipeline_cache_identity(char* out, size_t capacity) {
+    if (out && capacity > 0) { out[0] = 0; }
+    return 0;
+}
+#endif /* __cplusplus */
+
+#pragma pop_macro("vkCreateGraphicsPipelines")
+#pragma pop_macro("vkCreateComputePipelines")
+
 /* Creates a storage buffer with extra Vulkan usage bits. Used for
    acceleration structure build inputs. */
 _SOKOL_PRIVATE sg_resource_state _sgu_vk_create_buffer_with_usage(_sg_buffer_t* buf, const sg_buffer_desc* desc, VkBufferUsageFlags extra_usage) {
@@ -1679,6 +2309,451 @@ _SOKOL_PRIVATE void _sgu_mtl_readback_destroy(void* request) {
     [req->cmd_buffer release];
 #endif
     free(req);
+}
+
+/*
+    Metal pipeline compiles: background render pipelines and the binary archive.
+
+    Callers redirect sokol_gfx.h's two pipeline creates to the category methods
+    below with
+        #define newRenderPipelineStateWithDescriptor newSguRenderPipelineStateWithDescriptor
+        #define newComputePipelineStateWithDescriptor newSguComputePipelineStateWithDescriptor
+    around the sokol_gfx.h include only. Both defines must be gone (#undef)
+    before this header is included. The methods below call Metal's real
+    selectors, and with the defines still active they would call themselves.
+    The caller also declares the two methods in an @interface of the
+    NSObject category SguMetalPipelineCompilation before sokol_gfx.h so the
+    selectors are known there.
+
+    Render pipelines: with sgu_mtl_set_pipeline_async(true) on the calling
+    thread, a create that misses the process-wide cache starts a background
+    compile and fails with a "pending" error; sgu_mtl_pipeline_create_pending()
+    then returns true until the next render create on that thread. A later create
+    of the same pipeline returns the finished state at once. Entries, and the
+    shader functions they hold, live for the whole process.
+
+    Binary archive: one MTLBinaryArchive holds the compiled code of every
+    pipeline built this run. The host saves its bytes between runs
+    (sgu_mtl_get_pipeline_cache_data) and hands them back at the next start
+    (sgu_mtl_set_pipeline_cache_data), so a pipeline built in an earlier run
+    loads without compiling. Each create lists the archive in its descriptor.
+    Adding a pipeline to the archive recompiles it, so adds run on a private
+    serial queue and never block the calling thread. The archive lives for the
+    whole process.
+*/
+#include <pthread.h>
+
+#if __has_feature(objc_arc)
+#define _SGU_MTL_ASSIGN(var, obj) var = (obj)
+#define _SGU_MTL_PSO_DROP(obj) ((void)0)
+#define _SGU_MTL_NEW_RESULT(obj) (obj)
+#else
+#define _SGU_MTL_ASSIGN(var, obj) do { id _sgu_new = [(obj) retain]; [var release]; var = _sgu_new; } while (0)
+#define _SGU_MTL_NEW_RESULT(obj) [(obj) retain]
+#define _SGU_MTL_PSO_DROP(obj) [(obj) release]
+#endif
+
+/* Entry for one render pipeline; the functions stay retained so Metal cannot
+   reuse their addresses for other functions while the key lives. */
+@interface _SguMtlPipelineEntry : NSObject
+@property (nonatomic, retain) id<MTLFunction> vertex;
+@property (nonatomic, retain) id<MTLFunction> fragment;
+@property (nonatomic, retain) id<MTLRenderPipelineState> state; /* nil while in flight or after failure */
+@property (nonatomic) BOOL finished;
+@end
+@implementation _SguMtlPipelineEntry
+@end
+
+/* Guards the pipeline map and the archive state; Metal completion handlers run on Metal threads. */
+static pthread_mutex_t _sgu_mtl_pso_mutex = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary* _sgu_mtl_pso_map;      /* NSData key -> _SguMtlPipelineEntry */
+static __thread bool _sgu_mtl_pso_async;
+static __thread bool _sgu_mtl_pso_pending;
+
+static NSData* _sgu_mtl_archive_saved;             /* bytes from the host, until the archive exists */
+static NSData* _sgu_mtl_archive_serialized;        /* bytes from the sizing call of get_pipeline_cache_data */
+static id _sgu_mtl_archive;                        /* id<MTLBinaryArchive>, process lifetime */
+static id _sgu_mtl_archive_device;                 /* id<MTLDevice>, for the identity string */
+static bool _sgu_mtl_archive_tried;
+static bool _sgu_mtl_archive_dirty;
+static dispatch_queue_t _sgu_mtl_archive_queue;
+static NSMutableSet* _sgu_mtl_archive_added;       /* NSData keys already added */
+
+static void _sgu_mtl_key_add(NSMutableData* key, uint64_t value) {
+    [key appendBytes:&value length:sizeof(value)];
+}
+
+/* Fields of MTLRenderPipelineDescriptor that change the compiled state. The
+   label is left out. MTLFunction pointers stand for the shader code. */
+static NSData* _sgu_mtl_pso_key(MTLRenderPipelineDescriptor* desc) {
+    NSMutableData* key = [NSMutableData dataWithCapacity:200 * sizeof(uint64_t)];
+    _sgu_mtl_key_add(key, (uint64_t)(uintptr_t)(__bridge void*)desc.vertexFunction);
+    _sgu_mtl_key_add(key, (uint64_t)(uintptr_t)(__bridge void*)desc.fragmentFunction);
+    _sgu_mtl_key_add(key, desc.rasterSampleCount);
+    _sgu_mtl_key_add(key, desc.alphaToCoverageEnabled);
+    _sgu_mtl_key_add(key, desc.alphaToOneEnabled);
+    _sgu_mtl_key_add(key, desc.rasterizationEnabled);
+    _sgu_mtl_key_add(key, desc.inputPrimitiveTopology);
+    _sgu_mtl_key_add(key, desc.depthAttachmentPixelFormat);
+    _sgu_mtl_key_add(key, desc.stencilAttachmentPixelFormat);
+    /* Metal allows 8 color attachments and 31 buffer slots per stage. */
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor* color = desc.colorAttachments[i];
+        _sgu_mtl_key_add(key, color.pixelFormat);
+        _sgu_mtl_key_add(key, color.writeMask);
+        _sgu_mtl_key_add(key, color.blendingEnabled);
+        _sgu_mtl_key_add(key, color.rgbBlendOperation);
+        _sgu_mtl_key_add(key, color.alphaBlendOperation);
+        _sgu_mtl_key_add(key, color.sourceRGBBlendFactor);
+        _sgu_mtl_key_add(key, color.destinationRGBBlendFactor);
+        _sgu_mtl_key_add(key, color.sourceAlphaBlendFactor);
+        _sgu_mtl_key_add(key, color.destinationAlphaBlendFactor);
+    }
+    MTLVertexDescriptor* vertex = desc.vertexDescriptor;
+    for (NSUInteger i = 0; i < 31; ++i) {
+        MTLVertexAttributeDescriptor* attribute = vertex.attributes[i];
+        _sgu_mtl_key_add(key, attribute.format);
+        _sgu_mtl_key_add(key, attribute.offset);
+        _sgu_mtl_key_add(key, attribute.bufferIndex);
+        MTLVertexBufferLayoutDescriptor* layout = vertex.layouts[i];
+        _sgu_mtl_key_add(key, layout.stride);
+        _sgu_mtl_key_add(key, layout.stepFunction);
+        _sgu_mtl_key_add(key, layout.stepRate);
+        _sgu_mtl_key_add(key, desc.vertexBuffers[i].mutability);
+        _sgu_mtl_key_add(key, desc.fragmentBuffers[i].mutability);
+    }
+    return key;
+}
+
+static NSData* _sgu_mtl_compute_key(MTLComputePipelineDescriptor* desc) {
+    NSMutableData* key = [NSMutableData dataWithCapacity:3 * sizeof(uint64_t)];
+    _sgu_mtl_key_add(key, (uint64_t)(uintptr_t)(__bridge void*)desc.computeFunction);
+    _sgu_mtl_key_add(key, desc.threadGroupSizeIsMultipleOfThreadExecutionWidth);
+    _sgu_mtl_key_add(key, desc.maxTotalThreadsPerThreadgroup);
+    return key;
+}
+
+/* Returns the archive, or nil when the OS has none or creation failed. The
+   result is borrowed; the archive is never released. */
+static id _sgu_mtl_archive_get(id<MTLDevice> device) {
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    if (!_sgu_mtl_archive_tried) {
+        _sgu_mtl_archive_tried = true;
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            _SGU_MTL_ASSIGN(_sgu_mtl_archive_device, device);
+            MTLBinaryArchiveDescriptor* descriptor = [[MTLBinaryArchiveDescriptor alloc] init];
+            NSString* path = nil;
+            if (_sgu_mtl_archive_saved.length > 0) {
+                path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"sgu-load-%@.metalarchive", [[NSUUID UUID] UUIDString]]];
+                if ([_sgu_mtl_archive_saved writeToFile:path atomically:NO]) {
+                    descriptor.url = [NSURL fileURLWithPath:path];
+                }
+            }
+            NSError* error = nil;
+            id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:descriptor error:&error];
+            if (nil == archive && descriptor.url) {
+                /* Bytes from another device or OS build: start empty. */
+                descriptor.url = nil;
+                archive = [device newBinaryArchiveWithDescriptor:descriptor error:&error];
+            }
+            _SGU_MTL_PSO_DROP(descriptor);
+            if (path) {
+                [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+            }
+            _SGU_MTL_ASSIGN(_sgu_mtl_archive_saved, nil);
+            if (archive) {
+                _sgu_mtl_archive = archive; /* the +1 from newBinaryArchive stays owned here */
+                _sgu_mtl_archive_queue = dispatch_queue_create("sokol.metal.pipeline_archive", DISPATCH_QUEUE_SERIAL);
+                _sgu_mtl_archive_added = [[NSMutableSet alloc] init];
+            }
+        }
+    }
+    id archive = _sgu_mtl_archive;
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    return archive;
+}
+
+/* Records the key; returns the queue to add on, or nil when already added. */
+static dispatch_queue_t _sgu_mtl_archive_claim(NSData* key) {
+    dispatch_queue_t queue = nil;
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    if (![_sgu_mtl_archive_added containsObject:key]) {
+        [_sgu_mtl_archive_added addObject:key];
+        queue = _sgu_mtl_archive_queue;
+    }
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    return queue;
+}
+
+static void _sgu_mtl_archive_attach_render(id archive, MTLRenderPipelineDescriptor* descriptor) {
+    if (archive) {
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            descriptor.binaryArchives = @[ (id<MTLBinaryArchive>)archive ];
+        }
+    }
+}
+
+static void _sgu_mtl_archive_attach_compute(id archive, MTLComputePipelineDescriptor* descriptor) {
+    if (archive) {
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            descriptor.binaryArchives = @[ (id<MTLBinaryArchive>)archive ];
+        }
+    }
+}
+
+/* The block holds its own copy of the descriptor until it runs; the caller keeps its descriptor. */
+static void _sgu_mtl_archive_add_render(id archive, MTLRenderPipelineDescriptor* descriptor, NSData* key) {
+    if (nil == archive) {
+        return;
+    }
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        dispatch_queue_t queue = _sgu_mtl_archive_claim(key);
+        if (nil == queue) {
+            return;
+        }
+        MTLRenderPipelineDescriptor* copy = [descriptor copy];
+        dispatch_async(queue, ^{
+            NSError* error = nil;
+            if ([(id<MTLBinaryArchive>)archive addRenderPipelineFunctionsWithDescriptor:copy error:&error]) {
+                pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+                _sgu_mtl_archive_dirty = true;
+                pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+            }
+            _SGU_MTL_PSO_DROP(copy);
+        });
+    }
+}
+
+static void _sgu_mtl_archive_add_compute(id archive, MTLComputePipelineDescriptor* descriptor) {
+    if (nil == archive) {
+        return;
+    }
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        dispatch_queue_t queue = _sgu_mtl_archive_claim(_sgu_mtl_compute_key(descriptor));
+        if (nil == queue) {
+            return;
+        }
+        MTLComputePipelineDescriptor* copy = [descriptor copy];
+        dispatch_async(queue, ^{
+            NSError* error = nil;
+            if ([(id<MTLBinaryArchive>)archive addComputePipelineFunctionsWithDescriptor:copy error:&error]) {
+                pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+                _sgu_mtl_archive_dirty = true;
+                pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+            }
+            _SGU_MTL_PSO_DROP(copy);
+        });
+    }
+}
+
+@implementation NSObject (SguMetalPipelineCompilation)
+/* Returns +1, like the Metal method it replaces. */
+- (id<MTLRenderPipelineState>)newSguRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)descriptor error:(NSError**)error {
+    id<MTLDevice> device = (id<MTLDevice>)self;
+    _sgu_mtl_pso_pending = false;
+    const bool async = _sgu_mtl_pso_async;
+    NSData* key = _sgu_mtl_pso_key(descriptor);
+    bool start = false;
+    bool pending = false;
+    id<MTLRenderPipelineState> found_state = nil;
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    if (nil == _sgu_mtl_pso_map) {
+        _sgu_mtl_pso_map = [[NSMutableDictionary alloc] init];
+    }
+    _SguMtlPipelineEntry* entry = _sgu_mtl_pso_map[key];
+    if (entry) {
+        if (entry.state) {
+            found_state = entry.state;
+        } else if (!entry.finished && async) {
+            /* In flight: wait for it only when the caller wants a result now. */
+            pending = true;
+        }
+        /* A failed background compile falls through so Sokol logs Metal's error. */
+    } else if (async) {
+        _SguMtlPipelineEntry* fresh = [[_SguMtlPipelineEntry alloc] init];
+        fresh.vertex = descriptor.vertexFunction;
+        fresh.fragment = descriptor.fragmentFunction;
+        _sgu_mtl_pso_map[key] = fresh;
+        _SGU_MTL_PSO_DROP(fresh);
+        start = true;
+    }
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    if (found_state) {
+        return _SGU_MTL_NEW_RESULT(found_state);
+    }
+    if (pending) {
+        _sgu_mtl_pso_pending = true;
+        if (error) {
+            *error = [NSError errorWithDomain:@"SguMetalPipelinePending" code:0 userInfo:nil];
+        }
+        return nil;
+    }
+    id archive = _sgu_mtl_archive_get(device);
+    _sgu_mtl_archive_attach_render(archive, descriptor);
+    if (!start) {
+        id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:descriptor error:error];
+        if (state) {
+            _sgu_mtl_archive_add_render(archive, descriptor, key);
+        }
+        return state;
+    }
+    /* The caller releases its descriptor after this call. The copy lives until
+       the completion handler runs, which Metal calls on one of its own threads. */
+    MTLRenderPipelineDescriptor* copy = [descriptor copy];
+    [device newRenderPipelineStateWithDescriptor:copy
+                               completionHandler:^(id<MTLRenderPipelineState> state, NSError* err) {
+        (void)err;
+        pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+        _SguMtlPipelineEntry* done = _sgu_mtl_pso_map[key];
+        done.state = state;
+        done.finished = YES;
+        pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+        if (state) {
+            _sgu_mtl_archive_add_render(archive, copy, key);
+        }
+        _SGU_MTL_PSO_DROP(copy);
+    }];
+    _sgu_mtl_pso_pending = true;
+    if (error) {
+        *error = [NSError errorWithDomain:@"SguMetalPipelinePending" code:0 userInfo:nil];
+    }
+    return nil;
+}
+
+/* Compute pipelines stay synchronous; only the archive hookup is added. */
+- (id<MTLComputePipelineState>)newSguComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)descriptor
+                                                                options:(MTLPipelineOption)options
+                                                             reflection:(MTLAutoreleasedComputePipelineReflection*)reflection
+                                                                  error:(NSError**)error {
+    id<MTLDevice> device = (id<MTLDevice>)self;
+    id archive = _sgu_mtl_archive_get(device);
+    _sgu_mtl_archive_attach_compute(archive, descriptor);
+    id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:descriptor
+                                                                              options:options
+                                                                           reflection:reflection
+                                                                                error:error];
+    if (state) {
+        _sgu_mtl_archive_add_compute(archive, descriptor);
+    }
+    return state;
+}
+@end
+
+SOKOL_API_IMPL void sgu_mtl_set_pipeline_async(bool allowed) {
+    _sgu_mtl_pso_async = allowed;
+    /* Also clears the pending flag, so a compute create, which never reaches
+       the render hook, cannot read a stale one. */
+    if (allowed) {
+        _sgu_mtl_pso_pending = false;
+    }
+}
+
+SOKOL_API_IMPL bool sgu_mtl_pipeline_create_pending(void) {
+    return _sgu_mtl_pso_pending;
+}
+
+SOKOL_API_IMPL void sgu_mtl_set_pipeline_cache_data(const void* data, size_t size) {
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    if (!_sgu_mtl_archive_tried) {
+        _SGU_MTL_ASSIGN(_sgu_mtl_archive_saved, (data && size > 0) ? [NSData dataWithBytes:data length:size] : nil);
+    }
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+}
+
+/* Serializes the archive after queued adds finish. Returns nil on failure. */
+static NSData* _sgu_mtl_archive_serialize(void) {
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    id archive = _sgu_mtl_archive;
+    dispatch_queue_t queue = _sgu_mtl_archive_queue;
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    if (nil == archive || nil == queue) {
+        return nil;
+    }
+    NSData* bytes = nil;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        /* Let queued adds finish so the saved bytes include them. */
+        dispatch_sync(queue, ^{});
+        NSURL* url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"sgu-save-%@.metalarchive", [[NSUUID UUID] UUIDString]]]];
+        NSError* error = nil;
+        if ([(id<MTLBinaryArchive>)archive serializeToURL:url error:&error]) {
+            bytes = [NSData dataWithContentsOfURL:url];
+        }
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    }
+    return (bytes.length > 0) ? bytes : nil;
+}
+
+SOKOL_API_IMPL size_t sgu_mtl_get_pipeline_cache_data(void* out, size_t capacity) {
+    NSData* bytes = nil;
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    bytes = _sgu_mtl_archive_serialized;
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    if (nil == bytes) {
+        bytes = _sgu_mtl_archive_serialize();
+    }
+    if (nil == bytes) {
+        return 0;
+    }
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    if (out) {
+        /* The sizing call's bytes serve the copy call, then go. */
+        memcpy(out, bytes.bytes, (capacity < bytes.length) ? capacity : bytes.length);
+        _SGU_MTL_ASSIGN(_sgu_mtl_archive_serialized, nil);
+    } else {
+        _SGU_MTL_ASSIGN(_sgu_mtl_archive_serialized, bytes);
+    }
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    return bytes.length;
+}
+
+SOKOL_API_IMPL void sgu_mtl_shutdown_pipeline_cache(void) {
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    dispatch_queue_t queue = _sgu_mtl_archive_queue;
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    if (queue) {
+        dispatch_sync(queue, ^{});
+    }
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    _SGU_MTL_ASSIGN(_sgu_mtl_archive, nil);
+    _SGU_MTL_ASSIGN(_sgu_mtl_archive_device, nil);
+    _SGU_MTL_ASSIGN(_sgu_mtl_archive_serialized, nil);
+    _SGU_MTL_ASSIGN(_sgu_mtl_archive_added, nil);
+    _SGU_MTL_ASSIGN(_sgu_mtl_archive_saved, nil);
+    _sgu_mtl_archive_queue = nil; /* dispatch queues are Objective-C objects here; release it under manual counting */
+#if !__has_feature(objc_arc)
+    [queue release];
+#endif
+    _sgu_mtl_archive_tried = false;
+    _sgu_mtl_archive_dirty = false;
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+}
+
+SOKOL_API_IMPL int sgu_mtl_pipeline_cache_identity(char* out, size_t capacity) {
+    id<MTLDevice> device = nil;
+    pthread_mutex_lock(&_sgu_mtl_pso_mutex);
+    device = _sgu_mtl_archive_device;
+    pthread_mutex_unlock(&_sgu_mtl_pso_mutex);
+    if (nil == device && _sg.mtl.valid) {
+        device = _sg.mtl.device;
+    }
+    if (nil == device) {
+        return 0;
+    }
+    NSString* identity = [NSString stringWithFormat:@"%@|%@|%llu", device.name,
+        NSProcessInfo.processInfo.operatingSystemVersionString, (unsigned long long)device.registryID];
+    const char* text = identity.UTF8String;
+    if (nil == text) {
+        return 0;
+    }
+    const size_t length = strlen(text);
+    if (out && capacity > 0) {
+        const size_t n = (length < capacity - 1) ? length : capacity - 1;
+        memcpy(out, text, n);
+        out[n] = 0;
+    }
+    return (int)length;
 }
 
 #endif /* SOKOL_METAL */
