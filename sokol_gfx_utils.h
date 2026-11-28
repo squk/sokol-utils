@@ -2348,9 +2348,10 @@ _SOKOL_PRIVATE void _sgu_mtl_readback_destroy(void* request) {
 #define _SGU_MTL_PSO_DROP(obj) ((void)0)
 #define _SGU_MTL_NEW_RESULT(obj) (obj)
 #else
-#define _SGU_MTL_ASSIGN(var, obj) do { id _sgu_new = [(obj) retain]; [var release]; var = _sgu_new; } while (0)
-#define _SGU_MTL_NEW_RESULT(obj) [(obj) retain]
-#define _SGU_MTL_PSO_DROP(obj) [(obj) release]
+// The (id) casts let callers pass nil, which is nullptr in Objective-C++.
+#define _SGU_MTL_ASSIGN(var, obj) do { id _sgu_new = [(id)(obj) retain]; [(id)(var) release]; var = _sgu_new; } while (0)
+#define _SGU_MTL_NEW_RESULT(obj) [(id)(obj) retain]
+#define _SGU_MTL_PSO_DROP(obj) [(id)(obj) release]
 #endif
 
 /* Entry for one render pipeline; the functions stay retained so Metal cannot
