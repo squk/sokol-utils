@@ -625,11 +625,92 @@ SOKOL_GFX_UTILS_API_DECL bool sg_async_compute_setup(void);
 SOKOL_GFX_UTILS_API_DECL void sg_async_compute_shutdown(void);
 SOKOL_GFX_UTILS_API_DECL bool sg_async_compute_supported(void);
 SOKOL_GFX_UTILS_API_DECL bool sg_begin_async_compute_pass(const char* label);
+SOKOL_GFX_UTILS_API_DECL bool sg_begin_async_compute_pass_ex(const char* label, bool barrier);
+SOKOL_GFX_UTILS_API_DECL bool sg_is_async_compute_pass_open(void);
 SOKOL_GFX_UTILS_API_DECL void sg_end_async_compute_pass(void);
 SOKOL_GFX_UTILS_API_DECL uint64_t sg_async_compute_commit(void);
+/* Records that graphics-queue commands were recorded outside sokol passes (copies,
+   uploads), so the next sg_graphics_signal_async_compute signals anew. */
+SOKOL_GFX_UTILS_API_DECL void sg_async_compute_note_graphics(void);
 SOKOL_GFX_UTILS_API_DECL uint64_t sg_graphics_signal_async_compute(void);
 SOKOL_GFX_UTILS_API_DECL void sg_async_compute_wait_graphics(uint64_t token);
 SOKOL_GFX_UTILS_API_DECL void sg_graphics_wait_async_compute(uint64_t token);
+
+/* Aliasing heaps: placed images that share one block of GPU memory.
+   Metal only: an MTLHeap of type placement with untracked hazards, and
+   MTLTextures created at caller-chosen offsets. Sokol has no Vulkan or D3D11
+   image injection, so those backends report unsupported.
+
+   The caller owns aliasing order: two images whose byte ranges overlap must
+   never be live at once, and the first use of an image after its range was
+   used by another image treats the contents as undefined.
+
+   Untracked resources get no automatic synchronization from Metal. Callers can
+   either bracket each heap pass with sg_aliasing_heap_set_pass_uses_heap(true)
+   to serialize flagged encoders on fence slot 0, or call
+   sg_aliasing_heap_set_pass_sync(wait_mask, signal_slot, wait_fragment_only)
+   to wait only on producer/aliasing fence slots in [0, 63] and signal one slot
+   when the encoder ends. When a render or compute pass joins an already open
+   encoder, call sg_aliasing_heap_sync_open_pass() so the open encoder merges
+   the joining pass's external waits and signal slot.
+   Do not touch a heap image from an async compute encoder.
+
+   Vulkan: one VkDeviceMemory block; each image is a VkImage bound at its
+   offset, in a sokol image slot made the way sg_make_accel_input_buffer makes
+   buffers. The caller calls sg_aliasing_heap_acquire_image each time it
+   starts using an image, outside any pass: it records a full memory barrier
+   (earlier aliases of those bytes finish first) and marks the image's tracked
+   layout as discarded, so sokol's next barrier transitions it from
+   VK_IMAGE_LAYOUT_UNDEFINED. Sokol's own barriers order passes after that;
+   the flag above has no effect on Vulkan. The heap memory is freed through
+   sokol's deferred delete queue.
+   D3D11 has no placed resources and reports unsupported.
+
+   An image keeps its heap alive. sg_destroy_aliasing_heap drops only the
+   caller's reference. Images are made and destroyed with sg_make_image and
+   sg_destroy_image like any other. */
+SOKOL_GFX_UTILS_API_DECL void sg_aliasing_heap_set_pass_uses_heap(bool uses_heap);
+SOKOL_GFX_UTILS_API_DECL void sg_aliasing_heap_set_pass_sync(uint64_t wait_mask, int signal_slot, bool wait_fragment_only);
+SOKOL_GFX_UTILS_API_DECL void sg_aliasing_heap_sync_open_pass(void);
+SOKOL_GFX_UTILS_API_DECL bool sg_aliasing_heap_end_pass_sync(void);
+/* Call when a graph starts using an aliased image, outside any native pass.
+   Its contents are undefined from here. Only Vulkan acts; other backends
+   ignore it. */
+SOKOL_GFX_UTILS_API_DECL void sg_aliasing_heap_acquire_image(sg_image image);
+SOKOL_GFX_UTILS_API_DECL bool sg_aliasing_heap_supported(void);
+/* Size and offset alignment, in bytes, of an image placed in a heap. */
+SOKOL_GFX_UTILS_API_DECL bool sg_aliasing_heap_footprint(const sg_image_desc* desc, uint64_t* size, uint64_t* align);
+SOKOL_GFX_UTILS_API_DECL void* sg_make_aliasing_heap(uint64_t bytes, const char* label);
+SOKOL_GFX_UTILS_API_DECL void sg_destroy_aliasing_heap(void* heap);
+/* Returns an invalid image when the heap cannot hold desc at offset. */
+SOKOL_GFX_UTILS_API_DECL sg_image sg_make_aliased_image(void* heap, uint64_t offset, const sg_image_desc* desc);
+/* Buffers share a heap with images under the same aliasing rules. A placed
+   buffer lives in GPU-only memory: it takes no initial data, and the caller
+   writes it only from passes (storage, copy, indirect), never with
+   sg_update_buffer or write_transient/write_unsealed usage. Passes that touch
+   a placed buffer are bracketed with sg_aliasing_heap_set_pass_uses_heap like
+   passes that touch placed images. */
+SOKOL_GFX_UTILS_API_DECL bool sg_aliasing_heap_buffer_footprint(const sg_buffer_desc* desc, uint64_t* size, uint64_t* align);
+/* Returns an invalid buffer when the heap cannot hold desc at offset. */
+SOKOL_GFX_UTILS_API_DECL sg_buffer sg_make_aliased_buffer(void* heap, uint64_t offset, const sg_buffer_desc* desc);
+/* Call when a graph starts using an aliased buffer, outside any native pass.
+   Its contents are undefined from here. Only Vulkan acts. */
+SOKOL_GFX_UTILS_API_DECL void sg_aliasing_heap_acquire_buffer(sg_buffer buffer);
+
+/* Memoryless render attachments. The image has no backing memory outside a
+   render pass: its contents live in tile memory and vanish at the pass end.
+   Use it for an attachment that one render pass (or one run of continued
+   passes) clears or discards on load, never samples, copies or reads from
+   compute, and stores as SG_STOREACTION_DONTCARE. A pass that loads it reads
+   undefined data. Metal: MTLStorageModeMemoryless on Apple GPUs. Vulkan: a
+   VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT image on lazily allocated memory,
+   when the device has such a memory type. D3D11 and other backends report
+   unsupported. The desc must set usage.color_attachment or
+   usage.depth_stencil_attachment, and no storage, resolve or initial data.
+   Returns an invalid image when unsupported or on failure. Destroy it with
+   sg_destroy_image. */
+SOKOL_GFX_UTILS_API_DECL bool sg_memoryless_supported(void);
+SOKOL_GFX_UTILS_API_DECL sg_image sg_make_memoryless_image(const sg_image_desc* desc);
 
 #ifdef __cplusplus
 } /* extern "C" */
@@ -640,6 +721,17 @@ SOKOL_GFX_UTILS_API_DECL void sg_graphics_wait_async_compute(uint64_t token);
 /*-- IMPLEMENTATION ----------------------------------------------------------*/
 #ifdef SOKOL_GFX_UTILS_IMPL
 #define SOKOL_GFX_UTILS_IMPL_INCLUDED (1)
+
+/* True from a graphics-queue signal for async compute until graphics records more
+   commands. While it holds, the last signal token still orders every graphics
+   command, so sg_graphics_signal_async_compute reuses it instead of signaling (and
+   on Vulkan submitting) again. Consecutive async scopes with no graphics work
+   between them, such as Viagara ticks, then share one signal. */
+static bool _sgu_gfx_clean_since_signal;
+
+SOKOL_API_IMPL void sg_async_compute_note_graphics(void) {
+    _sgu_gfx_clean_since_signal = false;
+}
 
 #include <stdlib.h> // malloc, free
 #include <string.h> // memcpy
@@ -2675,6 +2767,11 @@ _SOKOL_PRIVATE bool _sgu_vk_split_next_pair(_sgu_vk_split_pair_t* out) {
 }
 #endif
 
+#if defined(SOKOL_METAL)
+/* Defined with the async compute state below. */
+_SOKOL_PRIVATE void _sgu_mtl_async_on_commit(void* user_data);
+#endif
+
 SOKOL_API_IMPL bool sg_flush_commands(void) {
     if (!sg_isvalid() || _sg.cur_pass.in_pass) return false;
 #if defined(SOKOL_METAL)
@@ -2711,6 +2808,8 @@ SOKOL_API_IMPL bool sg_flush_commands(void) {
             timing->command_buffer = nil;
         }
         [_sg.mtl.cmd_buffer commit];
+        /* Async buffers that waited on this buffer's signals can run now. */
+        _sgu_mtl_async_on_commit(NULL);
         /* The next buffer of the frame, made as sokol_gfx makes one but without
            the frame semaphore (see _sgu_mtl_split). Setting it now keeps the
            next pass from acquiring a buffer of its own. */
@@ -3543,6 +3642,7 @@ _SOKOL_PRIVATE bool _sgu_vk_accel_encode_build(VkCommandBuffer cmd, sg_accel a, 
    covers compute, transfer and earlier build writes only: render pass writes
    to build inputs are not ordered. */
 _SOKOL_PRIVATE bool _sgu_vk_accel_record(sg_accel a, const sg_accel_instance* inst, int count, bool refit) {
+    _sgu_gfx_clean_since_signal = false;
     _sg_vk_acquire_frame_command_buffers();
     VkCommandBuffer cmd = _sg.vk.frame.cmd_buf;
     if (!cmd) return false;
@@ -3567,6 +3667,7 @@ _SOKOL_PRIVATE bool _sgu_vk_accel_record(sg_accel a, const sg_accel_instance* in
 }
 
 _SOKOL_PRIVATE bool _sgu_vk_accel_record_from_buffer(sg_accel a, _sg_buffer_t* src_buf, int offset, int count, bool refit) {
+    _sgu_gfx_clean_since_signal = false;
     if (!_sgu_vk_accel_ensure_conv_pipeline()) return false;
     _sg_vk_acquire_frame_command_buffers();
     VkCommandBuffer cmd = _sg.vk.frame.cmd_buf;
@@ -5489,6 +5590,7 @@ _SOKOL_PRIVATE void _sgu_vk_bindless_clear_entry(sg_bindless_table t, int index)
 }
 
 _SOKOL_PRIVATE bool _sgu_vk_bindless_prepare_table(sg_bindless_table t) {
+    _sgu_gfx_clean_since_signal = false;
     if (t->kind != SG_BINDLESS_KIND_TEXTURES || t->high_water == 0) return true;
     _sg_vk_acquire_frame_command_buffers();
     VkCommandBuffer cmd = _sg.vk.frame.cmd_buf;
@@ -6259,6 +6361,16 @@ typedef struct _sgu_async_compute_mtl_state {
     uint64_t next_token;
     uint64_t next_gfx_token;
     uint64_t pending_gfx_wait;
+    /* The graphics buffer that holds signals not yet submitted. Compared by
+       address only; a new buffer means the old one was committed. */
+    const void* gfx_signal_cmd_buffer;
+    /* Async buffers held back until graphics commits, in queue order. Each is
+       enqueued and retained. See sg_async_compute_commit. */
+    const void* deferred[64];
+    int deferred_count;
+    bool commit_listener_added;
+    /* Token of the last graphics signal; see _sgu_gfx_clean_since_signal. */
+    uint64_t last_gfx_token;
 } _sgu_async_compute_mtl_state;
 
 static _sgu_async_compute_mtl_state _sgu_async_mtl;
@@ -6296,6 +6408,8 @@ bool sg_async_compute_setup(void) {
 void sg_async_compute_shutdown(void) {
     if (_sgu_async_mtl.in_pass) sg_end_async_compute_pass();
     _sgu_async_mtl_close_encoder();
+    /* Submitting graphics also commits async buffers still held back for it. */
+    if (_sgu_async_mtl.deferred_count > 0) sg_flush_commands();
     if (_sgu_async_mtl.cmd_buffer) {
         [_sgu_async_mtl.cmd_buffer commit];
         _SG_OBJC_RELEASE(_sgu_async_mtl.cmd_buffer);
@@ -6311,7 +6425,7 @@ bool sg_async_compute_supported(void) {
     return _sgu_async_mtl.supported;
 }
 
-bool sg_begin_async_compute_pass(const char* label) {
+bool sg_begin_async_compute_pass_ex(const char* label, bool barrier) {
     if (!sg_async_compute_supported()) return false;
     if (_sgu_async_mtl.in_pass || _sg.cur_pass.in_pass) return false;
     /* Wait on Sokol's frame semaphore before touching the rotating uniform buffer. */
@@ -6339,7 +6453,9 @@ bool sg_begin_async_compute_pass(const char* label) {
     }
     id<MTLComputeCommandEncoder> encoder = _sgu_async_mtl.encoder;
     if (encoder) {
-        [encoder memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
+        if (barrier) {
+            [encoder memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
+        }
     } else {
         encoder = [_sgu_async_mtl.cmd_buffer computeCommandEncoder];
         if (!encoder) return false;
@@ -6374,6 +6490,14 @@ bool sg_begin_async_compute_pass(const char* label) {
     return true;
 }
 
+bool sg_begin_async_compute_pass(const char* label) {
+    return sg_begin_async_compute_pass_ex(label, true);
+}
+
+bool sg_is_async_compute_pass_open(void) {
+    return _sgu_async_mtl.in_pass;
+}
+
 void sg_end_async_compute_pass(void) {
     if (!_sgu_async_mtl.in_pass) return;
     /* The encoder stays open for the next async pass (_sgu_async_mtl.encoder),
@@ -6387,6 +6511,29 @@ void sg_end_async_compute_pass(void) {
     _sg_mtl_clear_state_cache();
 }
 
+/* Commits the async buffers held back by sg_async_compute_commit, in order.
+   Call after the graphics buffer they wait on is committed. */
+static void _sgu_mtl_commit_deferred_async(void) {
+    for (int i = 0; i < _sgu_async_mtl.deferred_count; i++) {
+#if __has_feature(objc_arc)
+        id<MTLCommandBuffer> buffer = (__bridge_transfer id<MTLCommandBuffer>)_sgu_async_mtl.deferred[i];
+        [buffer commit];
+#else
+        id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)_sgu_async_mtl.deferred[i];
+        [buffer commit];
+        [buffer release];
+#endif
+        _sgu_async_mtl.deferred[i] = NULL;
+    }
+    _sgu_async_mtl.deferred_count = 0;
+}
+
+_SOKOL_PRIVATE void _sgu_mtl_async_on_commit(void* user_data) {
+    _SOKOL_UNUSED(user_data);
+    _sgu_async_mtl.gfx_signal_cmd_buffer = NULL;
+    _sgu_mtl_commit_deferred_async();
+}
+
 uint64_t sg_async_compute_commit(void) {
     if (_sgu_async_mtl.in_pass) sg_end_async_compute_pass();
     _sgu_async_mtl_close_encoder();
@@ -6397,6 +6544,37 @@ uint64_t sg_async_compute_commit(void) {
     /* Nothing else checks this queue: a fault or timeout here would only show
        as frame buffers timing out while they wait on the event. */
     _sgu_mtl_watch(_sgu_async_mtl.cmd_buffer);
+    /* A buffer that may wait on a graphics signal not yet submitted is held back
+       until graphics commits (sg_commit or sg_flush_commands), so no async buffer
+       sits on the GPU waiting for unsubmitted work, which Metal fails after
+       several seconds. Later async buffers follow it to keep queue order.
+       Submitting graphics at every signal instead cost a commit per async scope,
+       hundreds per frame. */
+    const bool unsubmitted = _sgu_async_mtl.gfx_signal_cmd_buffer != NULL &&
+        _sgu_async_mtl.gfx_signal_cmd_buffer == (__bridge const void*)_sg.mtl.cmd_buffer;
+    if (unsubmitted || _sgu_async_mtl.deferred_count > 0) {
+        if (!_sgu_async_mtl.commit_listener_added) {
+            sg_commit_listener listener;
+            memset(&listener, 0, sizeof(listener));
+            listener.func = _sgu_mtl_async_on_commit;
+            _sgu_async_mtl.commit_listener_added = sg_add_commit_listener(listener);
+        }
+        if (_sgu_async_mtl.commit_listener_added) {
+            [_sgu_async_mtl.cmd_buffer enqueue];
+#if __has_feature(objc_arc)
+            _sgu_async_mtl.deferred[_sgu_async_mtl.deferred_count++] =
+                (__bridge_retained const void*)_sgu_async_mtl.cmd_buffer;
+            _sgu_async_mtl.cmd_buffer = nil;
+#else
+            _sgu_async_mtl.deferred[_sgu_async_mtl.deferred_count++] = (const void*)_sgu_async_mtl.cmd_buffer;
+            _sgu_async_mtl.cmd_buffer = nil;
+#endif
+            /* A full list submits graphics, which commits the list. */
+            const int capacity = (int)(sizeof(_sgu_async_mtl.deferred) / sizeof(_sgu_async_mtl.deferred[0]));
+            if (_sgu_async_mtl.deferred_count == capacity && !sg_flush_commands()) return 0;
+            return token;
+        }
+    }
     [_sgu_async_mtl.cmd_buffer commit];
     _SG_OBJC_RELEASE(_sgu_async_mtl.cmd_buffer);
     return token;
@@ -6406,17 +6584,22 @@ uint64_t sg_graphics_signal_async_compute(void) {
     if (!sg_async_compute_supported()) return 0;
     /* Use Sokol's frame semaphore and end pending uploads before the event. */
     if (_sg.cur_pass.in_pass) return 0;
+    /* An open blit encoder holds copies recorded since the last signal. */
+    if (_sgu_gfx_clean_since_signal && _sgu_async_mtl.last_gfx_token != 0 &&
+        nil == _sg.mtl.blit_cmd_encoder) {
+        return _sgu_async_mtl.last_gfx_token;
+    }
     _sg_mtl_acquire_cmd_buffer();
     if (!_sg.mtl.cmd_buffer) return 0;
     _sg_mtl_finish_blit_cmd_encoder();
     const uint64_t token = _sgu_async_mtl.next_gfx_token++;
     [_sg.mtl.cmd_buffer encodeSignalEvent:_sgu_async_mtl.gfx_event value:token];
-    /* Submit the signal now, as the Vulkan path does. An async buffer that
-       waits on it may commit long before sg_commit; Metal times out a buffer
-       whose event wait stays unsignaled for several seconds, so a slow frame
-       (scene loading, blocking compiles) would fail the async work and every
-       graphics buffer that waits on it. */
-    if (!sg_flush_commands()) return 0;
+    _sgu_async_mtl.last_gfx_token = token;
+    _sgu_gfx_clean_since_signal = true;
+    /* The signal stays in the open graphics buffer, which commits at sg_commit
+       or sg_flush_commands. Async buffers that wait on it are held back until then
+       (sg_async_compute_commit). */
+    _sgu_async_mtl.gfx_signal_cmd_buffer = (__bridge const void*)_sg.mtl.cmd_buffer;
     return token;
 }
 
@@ -6464,9 +6647,39 @@ typedef struct _sgu_async_compute_vk_state {
     uint64_t next_token;
     uint64_t next_gfx_token;
     uint64_t pending_gfx_wait;
+    /* Token of the last graphics signal; see _sgu_gfx_clean_since_signal. */
+    uint64_t last_gfx_token;
+    /* Trace hooks that clear _sgu_gfx_clean_since_signal, chained to these. */
+    bool trace_hooks_installed;
+    sg_trace_hooks previous_hooks;
 } _sgu_async_compute_vk_state;
 
 static _sgu_async_compute_vk_state _sgu_async_vk;
+
+#if defined(SOKOL_TRACE_HOOKS)
+/* Passes and sokol uploads record graphics commands; the next async signal must
+   cover them (_sgu_gfx_clean_since_signal). Each hook chains to the previous set. */
+_SOKOL_PRIVATE void _sgu_vk_async_trace_begin_pass(const sg_pass* pass, void* user_data) {
+    _SOKOL_UNUSED(user_data);
+    _sgu_gfx_clean_since_signal = false;
+    const sg_trace_hooks* prev = &_sgu_async_vk.previous_hooks;
+    if (prev->begin_pass) prev->begin_pass(pass, prev->user_data);
+}
+#define _SGU_VK_ASYNC_TRACE(name, decl_args, call_args) \
+    _SOKOL_PRIVATE void _sgu_vk_async_trace_##name decl_args { \
+        _sgu_gfx_clean_since_signal = false; \
+        const sg_trace_hooks* prev = &_sgu_async_vk.previous_hooks; \
+        if (prev->name) prev->name call_args; \
+    }
+_SGU_VK_ASYNC_TRACE(write_buffer_transient, (const sg_write_buffer_desc* desc, void* user_data), (desc, prev->user_data))
+_SGU_VK_ASYNC_TRACE(write_image_transient, (const sg_write_image_desc* desc, void* user_data), (desc, prev->user_data))
+_SGU_VK_ASYNC_TRACE(write_buffer_unsealed, (const sg_write_buffer_desc* desc, void* user_data), (desc, prev->user_data))
+_SGU_VK_ASYNC_TRACE(write_image_unsealed, (const sg_write_image_desc* desc, void* user_data), (desc, prev->user_data))
+_SGU_VK_ASYNC_TRACE(copy_buffer_to_buffer, (const sg_copy_buffer_to_buffer_desc* desc, void* user_data), (desc, prev->user_data))
+_SGU_VK_ASYNC_TRACE(copy_buffer_to_image, (const sg_copy_buffer_to_image_desc* desc, void* user_data), (desc, prev->user_data))
+_SGU_VK_ASYNC_TRACE(copy_image_to_image, (const sg_copy_image_to_image_desc* desc, void* user_data), (desc, prev->user_data))
+#undef _SGU_VK_ASYNC_TRACE
+#endif
 
 bool sg_async_compute_setup(void) {
     if (_sgu_async_vk.initialized) return _sgu_async_vk.supported;
@@ -6565,6 +6778,22 @@ bool sg_async_compute_setup(void) {
     }
 
     _sgu_async_vk.supported = true;
+#if defined(SOKOL_TRACE_HOOKS)
+    if (!_sgu_async_vk.trace_hooks_installed) {
+        sg_trace_hooks hooks;
+        memset(&hooks, 0, sizeof(hooks));
+        hooks.begin_pass = _sgu_vk_async_trace_begin_pass;
+        hooks.write_buffer_transient = _sgu_vk_async_trace_write_buffer_transient;
+        hooks.write_image_transient = _sgu_vk_async_trace_write_image_transient;
+        hooks.write_buffer_unsealed = _sgu_vk_async_trace_write_buffer_unsealed;
+        hooks.write_image_unsealed = _sgu_vk_async_trace_write_image_unsealed;
+        hooks.copy_buffer_to_buffer = _sgu_vk_async_trace_copy_buffer_to_buffer;
+        hooks.copy_buffer_to_image = _sgu_vk_async_trace_copy_buffer_to_image;
+        hooks.copy_image_to_image = _sgu_vk_async_trace_copy_image_to_image;
+        _sgu_async_vk.previous_hooks = sg_install_trace_hooks(&hooks);
+        _sgu_async_vk.trace_hooks_installed = true;
+    }
+#endif
     return true;
 }
 
@@ -6620,6 +6849,15 @@ bool sg_begin_async_compute_pass(const char* label) {
     memset(&_sg.cur_pip, 0, sizeof(_sg.cur_pip));
     _sgu_async_vk.in_pass = true;
     return true;
+}
+
+bool sg_begin_async_compute_pass_ex(const char* label, bool barrier) {
+    (void)barrier;
+    return sg_begin_async_compute_pass(label);
+}
+
+bool sg_is_async_compute_pass_open(void) {
+    return _sgu_async_vk.in_pass;
 }
 
 void sg_end_async_compute_pass(void) {
@@ -6705,6 +6943,11 @@ static bool _sgu_vk_flush_graphics_cmd(VkSemaphoreSubmitInfo* wait_info, VkSemap
 
 uint64_t sg_graphics_signal_async_compute(void) {
     if (!sg_async_compute_supported()) return 0;
+    /* A timeline semaphore signals only at a submit, so each new signal costs a
+       graphics submit. With no graphics commands since the last one, reuse it. */
+    /* Without the trace hooks, passes would not clear the flag. */
+    if (_sgu_async_vk.trace_hooks_installed && _sgu_gfx_clean_since_signal && _sgu_async_vk.last_gfx_token != 0)
+        return _sgu_async_vk.last_gfx_token;
     const uint64_t token = _sgu_async_vk.next_gfx_token++;
     _SG_STRUCT(VkSemaphoreSubmitInfo, sig_info);
     sig_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -6712,6 +6955,8 @@ uint64_t sg_graphics_signal_async_compute(void) {
     sig_info.value = token;
     sig_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     if (!_sgu_vk_flush_graphics_cmd(NULL, &sig_info)) return 0;
+    _sgu_async_vk.last_gfx_token = token;
+    _sgu_gfx_clean_since_signal = true;
     return token;
 }
 
@@ -6797,6 +7042,15 @@ bool sg_begin_async_compute_pass(const char* label) {
     return true;
 }
 
+bool sg_begin_async_compute_pass_ex(const char* label, bool barrier) {
+    (void)barrier;
+    return sg_begin_async_compute_pass(label);
+}
+
+bool sg_is_async_compute_pass_open(void) {
+    return _sgu_async_d3d11.in_pass;
+}
+
 void sg_end_async_compute_pass(void) {
     if (!_sgu_async_d3d11.in_pass) return;
     _sg.d3d11.ctx = _sgu_async_d3d11.saved_ctx;
@@ -6848,12 +7102,719 @@ bool sg_async_compute_setup(void) { return false; }
 void sg_async_compute_shutdown(void) {}
 bool sg_async_compute_supported(void) { return false; }
 bool sg_begin_async_compute_pass(const char* label) { (void)label; return false; }
+bool sg_begin_async_compute_pass_ex(const char* label, bool barrier) { (void)label; (void)barrier; return false; }
+bool sg_is_async_compute_pass_open(void) { return false; }
 void sg_end_async_compute_pass(void) {}
 uint64_t sg_async_compute_commit(void) { return 0; }
 uint64_t sg_graphics_signal_async_compute(void) { return 0; }
 void sg_async_compute_wait_graphics(uint64_t token) { (void)token; }
 void sg_graphics_wait_async_compute(uint64_t token) { (void)token; }
 #endif
+
+/*-- aliasing heaps --*/
+static uint64_t _sgu_heap_pending_wait_mask;
+static int _sgu_heap_pending_signal_slot = -1;
+static bool _sgu_heap_pending_fragment_only;
+static bool _sgu_heap_pending_signaled;
+
+SOKOL_API_IMPL void sg_aliasing_heap_set_pass_sync(uint64_t wait_mask, int signal_slot, bool wait_fragment_only) {
+    _sgu_heap_pending_wait_mask = wait_mask;
+    _sgu_heap_pending_signal_slot = (signal_slot >= 0 && signal_slot < 64) ? signal_slot : -1;
+    _sgu_heap_pending_fragment_only = wait_fragment_only;
+    _sgu_heap_pending_signaled = false;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_end_pass_sync(void) {
+    const bool signaled = _sgu_heap_pending_signaled;
+    _sgu_heap_pending_wait_mask = 0;
+    _sgu_heap_pending_signal_slot = -1;
+    _sgu_heap_pending_fragment_only = false;
+    _sgu_heap_pending_signaled = false;
+    return signaled;
+}
+
+SOKOL_API_IMPL void sg_aliasing_heap_set_pass_uses_heap(bool uses_heap) {
+    sg_aliasing_heap_set_pass_sync(uses_heap ? 1ull : 0ull, uses_heap ? 0 : -1, false);
+}
+
+SOKOL_API_IMPL void sg_aliasing_heap_acquire_image(sg_image image) {
+    #if defined(SOKOL_VULKAN)
+    _sg_image_t* img = _sg_lookup_image(image.id);
+    if (!img || !img->vk.img) return;
+    /* Order every earlier use of the aliased bytes before this image's first
+       transition, then make that transition start from UNDEFINED. */
+    sg_indirect_barrier();
+    img->vk.cur_access |= _SG_VK_ACCESS_DISCARD;
+    #else
+    (void)image;
+    #endif
+}
+
+SOKOL_API_IMPL void sg_aliasing_heap_acquire_buffer(sg_buffer buffer) {
+    #if defined(SOKOL_VULKAN)
+    _sg_buffer_t* buf = _sg_lookup_buffer(buffer.id);
+    if (!buf || !buf->vk.buf) return;
+    /* Order earlier uses of the aliased bytes before this buffer's first access. */
+    sg_indirect_barrier();
+    buf->vk.cur_access = _sg_vk_default_buffer_access_mask(buf);
+    #else
+    (void)buffer;
+    #endif
+}
+
+#if defined(SOKOL_METAL)
+#import <objc/runtime.h>
+
+typedef struct {
+    int live_heaps;
+    id<MTLFence> fences[64];
+    uint64_t live_fences;       /* fence slots updated by at least one ended encoder */
+    uint64_t open_wait_mask;    /* fence slots `flagged` waits on before endEncoding */
+    uint64_t open_signal_mask;  /* fence slots `flagged` updates before endEncoding */
+    bool open_fragment_only;    /* true while every wait on `flagged` needs fragment stage only */
+    id flagged;                 /* open encoder tracked for fence waits and updates */
+} _sgu_mtl_heap_state_t;
+static _sgu_mtl_heap_state_t _sgu_mtl_heap_state;
+static char _sgu_mtl_heap_owner_key;
+
+/* Describes a private, untracked placement texture. Returns nil for formats
+   Metal lacks. Heap and texture must agree on storage and hazard mode. */
+_SOKOL_PRIVATE MTLTextureDescriptor* _sgu_mtl_heap_texture_desc(const sg_image_desc* desc) {
+    const sg_image_desc d = sg_query_image_defaults(desc);
+    MTLTextureDescriptor* t = [[MTLTextureDescriptor alloc] init];
+    t.textureType = _sg_mtl_texture_type(d.type, d.sample_count > 1);
+    t.pixelFormat = _sg_mtl_pixel_format(d.pixel_format);
+    if (MTLPixelFormatInvalid == t.pixelFormat) {
+        [t release];
+        return nil;
+    }
+    t.width = (NSUInteger)d.width;
+    t.height = (NSUInteger)d.height;
+    t.depth = (SG_IMAGETYPE_3D == d.type) ? (NSUInteger)d.num_slices : 1;
+    t.arrayLength = (SG_IMAGETYPE_ARRAY == d.type) ? (NSUInteger)d.num_slices : 1;
+    t.mipmapLevelCount = (NSUInteger)d.num_mipmaps;
+    t.sampleCount = (NSUInteger)d.sample_count;
+    MTLTextureUsage usage = MTLTextureUsageShaderRead;
+    if (d.usage.color_attachment || d.usage.resolve_attachment || d.usage.depth_stencil_attachment) {
+        usage |= MTLTextureUsageRenderTarget;
+    }
+    if (d.usage.storage_image) {
+        usage |= MTLTextureUsageShaderWrite;
+    }
+    t.usage = usage;
+    t.storageMode = MTLStorageModePrivate;
+    t.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    return [t autorelease];
+}
+
+_SOKOL_PRIVATE void _sgu_mtl_heap_apply_pending(id enc) {
+    if (!enc || 0 == _sgu_mtl_heap_state.live_heaps) {
+        return;
+    }
+    if (_sgu_mtl_heap_state.flagged != enc) {
+        _sgu_mtl_heap_state.flagged = nil;
+        _sgu_mtl_heap_state.open_wait_mask = 0;
+        _sgu_mtl_heap_state.open_signal_mask = 0;
+        _sgu_mtl_heap_state.open_fragment_only = true;
+    }
+    /* Omit waits on fence slots this same open encoder will signal at endEncoding;
+       passes sharing an encoder order their work with intra-encoder barriers. */
+    const uint64_t ext_waits =
+        (_sgu_heap_pending_wait_mask & _sgu_mtl_heap_state.live_fences) & ~_sgu_mtl_heap_state.open_signal_mask;
+    const uint64_t signal_bit =
+        (_sgu_heap_pending_signal_slot >= 0) ? (1ull << (uint32_t)_sgu_heap_pending_signal_slot) : 0ull;
+    if (0 == ext_waits && 0 == signal_bit) {
+        return;
+    }
+    _sgu_mtl_heap_state.flagged = enc;
+    if (ext_waits) {
+        _sgu_mtl_heap_state.open_wait_mask |= ext_waits;
+        _sgu_mtl_heap_state.open_fragment_only =
+            _sgu_mtl_heap_state.open_fragment_only && _sgu_heap_pending_fragment_only;
+    }
+    if (signal_bit) {
+        _sgu_mtl_heap_state.open_signal_mask |= signal_bit;
+        _sgu_heap_pending_signaled = true;
+    }
+}
+
+/* Called by the Metal encoder wrappers right after sokol creates an encoder. */
+_SOKOL_PRIVATE void _sgu_mtl_heap_encoder_begin(id enc) {
+    /* Graphics work follows the last async signal; the next one must be new. */
+    _sgu_gfx_clean_since_signal = false;
+    _sgu_mtl_heap_state.flagged = nil;
+    _sgu_mtl_heap_state.open_wait_mask = 0;
+    _sgu_mtl_heap_state.open_signal_mask = 0;
+    _sgu_mtl_heap_state.open_fragment_only = true;
+    _sgu_mtl_heap_apply_pending(enc);
+}
+
+/* Called by the Metal encoder wrappers just before sokol ends an encoder. */
+_SOKOL_PRIVATE void _sgu_mtl_heap_encoder_end(id enc) {
+    if (!enc || enc != _sgu_mtl_heap_state.flagged) {
+        return;
+    }
+    const uint64_t wait_mask = _sgu_mtl_heap_state.open_wait_mask;
+    const uint64_t signal_mask = _sgu_mtl_heap_state.open_signal_mask;
+    const MTLRenderStages wait_stages =
+        _sgu_mtl_heap_state.open_fragment_only ? MTLRenderStageFragment : MTLRenderStageVertex;
+    _sgu_mtl_heap_state.flagged = nil;
+    _sgu_mtl_heap_state.open_wait_mask = 0;
+    _sgu_mtl_heap_state.open_signal_mask = 0;
+    _sgu_mtl_heap_state.open_fragment_only = true;
+
+    if ([enc conformsToProtocol:@protocol(MTLRenderCommandEncoder)]) {
+        id<MTLRenderCommandEncoder> renc = (id<MTLRenderCommandEncoder>)enc;
+        for (uint64_t bits = wait_mask; bits; bits &= bits - 1ull) {
+            const int slot = __builtin_ctzll(bits);
+            if (_sgu_mtl_heap_state.fences[slot]) {
+                [renc waitForFence:_sgu_mtl_heap_state.fences[slot] beforeStages:wait_stages];
+            }
+        }
+        for (uint64_t bits = signal_mask; bits; bits &= bits - 1ull) {
+            const int slot = __builtin_ctzll(bits);
+            if (!_sgu_mtl_heap_state.fences[slot]) {
+                /* Kept to process exit: unretained command buffers may still name it. */
+                _sgu_mtl_heap_state.fences[slot] = [_sg.mtl.device newFence];
+            }
+            [renc updateFence:_sgu_mtl_heap_state.fences[slot] afterStages:MTLRenderStageFragment];
+        }
+    } else if ([enc conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
+        id<MTLComputeCommandEncoder> cenc = (id<MTLComputeCommandEncoder>)enc;
+        for (uint64_t bits = wait_mask; bits; bits &= bits - 1ull) {
+            const int slot = __builtin_ctzll(bits);
+            if (_sgu_mtl_heap_state.fences[slot]) {
+                [cenc waitForFence:_sgu_mtl_heap_state.fences[slot]];
+            }
+        }
+        for (uint64_t bits = signal_mask; bits; bits &= bits - 1ull) {
+            const int slot = __builtin_ctzll(bits);
+            if (!_sgu_mtl_heap_state.fences[slot]) {
+                _sgu_mtl_heap_state.fences[slot] = [_sg.mtl.device newFence];
+            }
+            [cenc updateFence:_sgu_mtl_heap_state.fences[slot]];
+        }
+    } else if ([enc conformsToProtocol:@protocol(MTLBlitCommandEncoder)]) {
+        id<MTLBlitCommandEncoder> benc = (id<MTLBlitCommandEncoder>)enc;
+        for (uint64_t bits = wait_mask; bits; bits &= bits - 1ull) {
+            const int slot = __builtin_ctzll(bits);
+            if (_sgu_mtl_heap_state.fences[slot]) {
+                [benc waitForFence:_sgu_mtl_heap_state.fences[slot]];
+            }
+        }
+        for (uint64_t bits = signal_mask; bits; bits &= bits - 1ull) {
+            const int slot = __builtin_ctzll(bits);
+            if (!_sgu_mtl_heap_state.fences[slot]) {
+                _sgu_mtl_heap_state.fences[slot] = [_sg.mtl.device newFence];
+            }
+            [benc updateFence:_sgu_mtl_heap_state.fences[slot]];
+        }
+    } else {
+        return;
+    }
+    _sgu_mtl_heap_state.live_fences |= signal_mask;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_supported(void) {
+    if (!_sg.mtl.valid || !_sg.mtl.device) {
+        return false;
+    }
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        return true;
+    }
+    return false;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_footprint(const sg_image_desc* desc, uint64_t* size, uint64_t* align) {
+    if (!desc || !size || !align || !sg_aliasing_heap_supported()) {
+        return false;
+    }
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        MTLTextureDescriptor* t = _sgu_mtl_heap_texture_desc(desc);
+        if (!t) {
+            return false;
+        }
+        const MTLSizeAndAlign sa = [_sg.mtl.device heapTextureSizeAndAlignWithDescriptor:t];
+        *size = (uint64_t)sa.size;
+        *align = (uint64_t)sa.align;
+        return sa.size > 0;
+    }
+    return false;
+}
+
+SOKOL_API_IMPL void* sg_make_aliasing_heap(uint64_t bytes, const char* label) {
+    if (0 == bytes || !sg_aliasing_heap_supported()) {
+        return 0;
+    }
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        MTLHeapDescriptor* d = [[MTLHeapDescriptor alloc] init];
+        d.type = MTLHeapTypePlacement;
+        d.storageMode = MTLStorageModePrivate;
+        d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        d.size = (NSUInteger)bytes;
+        id<MTLHeap> heap = [_sg.mtl.device newHeapWithDescriptor:d];
+        [d release];
+        if (!heap) {
+            return 0;
+        }
+        if (label) {
+            heap.label = [NSString stringWithUTF8String:label];
+        }
+        _sgu_mtl_heap_state.live_heaps++;
+        return (void*)heap;
+    }
+    return 0;
+}
+
+SOKOL_API_IMPL void sg_destroy_aliasing_heap(void* heap) {
+    if (!heap) {
+        return;
+    }
+    SOKOL_ASSERT(_sgu_mtl_heap_state.live_heaps > 0);
+    _sgu_mtl_heap_state.live_heaps--;
+    /* Images hold their own reference, so in-flight work keeps the memory. */
+    [(id<MTLHeap>)heap release];
+}
+
+SOKOL_API_IMPL sg_image sg_make_aliased_image(void* heap_ptr, uint64_t offset, const sg_image_desc* desc) {
+    sg_image invalid = { SG_INVALID_ID };
+    if (!heap_ptr || !desc || !sg_aliasing_heap_supported()) {
+        return invalid;
+    }
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        id<MTLHeap> heap = (id<MTLHeap>)heap_ptr;
+        MTLTextureDescriptor* t = _sgu_mtl_heap_texture_desc(desc);
+        if (!t) {
+            return invalid;
+        }
+        id<MTLTexture> tex = [heap newTextureWithDescriptor:t offset:(NSUInteger)offset];
+        if (!tex) {
+            return invalid;
+        }
+        objc_setAssociatedObject(tex, &_sgu_mtl_heap_owner_key, heap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        sg_image_desc injected = *desc;
+        injected.data.ptr = 0;
+        injected.data.size = 0;
+        /* Sokol consumes this +1 reference on success. */
+        injected.mtl_texture = (const void*)tex;
+        const sg_image image = sg_make_image(&injected);
+        if (sg_query_image_state(image) != SG_RESOURCESTATE_VALID) {
+            [tex release];
+            return image;
+        }
+        return image;
+    }
+    return invalid;
+}
+
+SOKOL_API_IMPL bool sg_memoryless_supported(void) {
+    if (!_sg.mtl.valid || !_sg.mtl.device) {
+        return false;
+    }
+    if (@available(macOS 11.0, iOS 13.0, *)) {
+        return [_sg.mtl.device supportsFamily:MTLGPUFamilyApple1];
+    }
+    return false;
+}
+
+SOKOL_API_IMPL sg_image sg_make_memoryless_image(const sg_image_desc* desc) {
+    sg_image invalid = { SG_INVALID_ID };
+    if (!desc || !sg_memoryless_supported()) {
+        return invalid;
+    }
+    if (@available(macOS 11.0, iOS 13.0, *)) {
+        const sg_image_desc d = sg_query_image_defaults(desc);
+        const bool attachment = d.usage.color_attachment || d.usage.depth_stencil_attachment;
+        if (!attachment || d.usage.storage_image || d.usage.resolve_attachment || d.data.ptr || d.mtl_texture) {
+            return invalid;
+        }
+        MTLTextureDescriptor* t = _sgu_mtl_heap_texture_desc(desc);
+        if (!t) {
+            return invalid;
+        }
+        t.usage = MTLTextureUsageRenderTarget;
+        t.storageMode = MTLStorageModeMemoryless;
+        id<MTLTexture> tex = [_sg.mtl.device newTextureWithDescriptor:t];
+        if (!tex) {
+            return invalid;
+        }
+        sg_image_desc injected = d;
+        /* Sokol consumes this +1 reference on success. */
+        injected.mtl_texture = (const void*)tex;
+        const sg_image image = sg_make_image(&injected);
+        if (sg_query_image_state(image) != SG_RESOURCESTATE_VALID) {
+            [tex release];
+        }
+        return image;
+    }
+    return invalid;
+}
+
+/* A placed buffer is private and untracked, like a placed texture. */
+_SOKOL_PRIVATE bool _sgu_heap_buffer_desc_ok(const sg_buffer_desc* d) {
+    return d->size > 0 && !d->data.ptr && !d->usage.write_transient && !d->usage.write_unsealed &&
+           !d->usage.staging_buffer && !d->usage.staging_index_buffer &&
+           !d->gl_buffer && !d->mtl_buffer && !d->d3d11_buffer && !d->wgpu_buffer;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_buffer_footprint(const sg_buffer_desc* desc, uint64_t* size, uint64_t* align) {
+    if (!desc || !size || !align || !sg_aliasing_heap_supported()) {
+        return false;
+    }
+    const sg_buffer_desc d = sg_query_buffer_defaults(desc);
+    if (!_sgu_heap_buffer_desc_ok(&d)) {
+        return false;
+    }
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        const MTLResourceOptions opts = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+        const MTLSizeAndAlign sa = [_sg.mtl.device heapBufferSizeAndAlignWithLength:(NSUInteger)d.size options:opts];
+        *size = (uint64_t)sa.size;
+        *align = (uint64_t)sa.align;
+        return sa.size > 0;
+    }
+    return false;
+}
+
+SOKOL_API_IMPL sg_buffer sg_make_aliased_buffer(void* heap_ptr, uint64_t offset, const sg_buffer_desc* desc) {
+    sg_buffer invalid = { SG_INVALID_ID };
+    if (!heap_ptr || !desc || !sg_aliasing_heap_supported()) {
+        return invalid;
+    }
+    const sg_buffer_desc d = sg_query_buffer_defaults(desc);
+    if (!_sgu_heap_buffer_desc_ok(&d)) {
+        return invalid;
+    }
+    if (@available(macOS 10.15, iOS 13.0, *)) {
+        id<MTLHeap> heap = (id<MTLHeap>)heap_ptr;
+        const MTLResourceOptions opts = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+        id<MTLBuffer> mtl_buf = [heap newBufferWithLength:(NSUInteger)d.size options:opts offset:(NSUInteger)offset];
+        if (!mtl_buf) {
+            return invalid;
+        }
+        objc_setAssociatedObject(mtl_buf, &_sgu_mtl_heap_owner_key, heap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        sg_buffer_desc injected = d;
+        /* Sokol consumes this +1 reference on success. */
+        injected.mtl_buffer = (const void*)mtl_buf;
+        const sg_buffer buffer = sg_make_buffer(&injected);
+        if (sg_query_buffer_state(buffer) != SG_RESOURCESTATE_VALID) {
+            [mtl_buf release];
+        }
+        return buffer;
+    }
+    return invalid;
+}
+#elif defined(SOKOL_VULKAN)
+typedef struct {
+    VkDeviceMemory mem;
+    uint64_t size;
+    uint32_t type_index;
+} _sgu_vk_heap_t;
+/* Memory types every image seen by sg_aliasing_heap_footprint can bind to. */
+static uint32_t _sgu_vk_heap_type_bits = 0xFFFFFFFFu;
+
+/* Mirrors the VkImageCreateInfo of _sg_vk_create_image, from a desc that has
+   sokol's defaults applied. */
+_SOKOL_PRIVATE void _sgu_vk_heap_image_info(const sg_image_desc* d, VkImageCreateInfo* ci) {
+    memset(ci, 0, sizeof(*ci));
+    ci->sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci->flags = _sg_vk_image_create_flags(d->type);
+    ci->imageType = _sg_vk_image_type(d->type);
+    ci->format = _sg_vk_format(d->pixel_format);
+    ci->extent.width = (uint32_t)d->width;
+    ci->extent.height = (uint32_t)d->height;
+    if (d->type == SG_IMAGETYPE_3D) {
+        ci->extent.depth = (uint32_t)d->num_slices;
+        ci->arrayLayers = 1;
+    } else {
+        ci->extent.depth = 1;
+        ci->arrayLayers = (uint32_t)d->num_slices;
+    }
+    ci->mipLevels = (uint32_t)d->num_mipmaps;
+    ci->samples = (VkSampleCountFlagBits)d->sample_count;
+    ci->tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci->usage = _sg_vk_image_usage(&d->usage);
+    ci->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_supported(void) {
+    return _sg.vk.dev != 0;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_footprint(const sg_image_desc* desc, uint64_t* size, uint64_t* align) {
+    if (!desc || !size || !align || !sg_aliasing_heap_supported()) {
+        return false;
+    }
+    const sg_image_desc d = sg_query_image_defaults(desc);
+    VkImageCreateInfo ci;
+    _sgu_vk_heap_image_info(&d, &ci);
+    VkImage probe = 0;
+    if (vkCreateImage(_sg.vk.dev, &ci, 0, &probe) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements reqs;
+    vkGetImageMemoryRequirements(_sg.vk.dev, probe, &reqs);
+    vkDestroyImage(_sg.vk.dev, probe, 0);
+    _sgu_vk_heap_type_bits &= reqs.memoryTypeBits;
+    *size = (uint64_t)reqs.size;
+    *align = (uint64_t)reqs.alignment;
+    return reqs.size > 0;
+}
+
+SOKOL_API_IMPL void* sg_make_aliasing_heap(uint64_t bytes, const char* label) {
+    if (0 == bytes || !sg_aliasing_heap_supported()) {
+        return 0;
+    }
+    const int type_index = _sg_vk_mem_find_memory_type_index(_sgu_vk_heap_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (-1 == type_index) {
+        return 0;
+    }
+    /* Placed storage buffers take device addresses, so the block allows them. */
+    _SG_STRUCT(VkMemoryAllocateFlagsInfo, flags_info);
+    flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    _SG_STRUCT(VkMemoryAllocateInfo, alloc_info);
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.pNext = &flags_info;
+    alloc_info.allocationSize = (VkDeviceSize)bytes;
+    alloc_info.memoryTypeIndex = (uint32_t)type_index;
+    VkDeviceMemory mem = 0;
+    if (vkAllocateMemory(_sg.vk.dev, &alloc_info, 0, &mem) != VK_SUCCESS) {
+        return 0;
+    }
+    _sg_vk_set_object_label(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)mem, label);
+    _sgu_vk_heap_t* heap = (_sgu_vk_heap_t*)malloc(sizeof(_sgu_vk_heap_t));
+    if (!heap) {
+        vkFreeMemory(_sg.vk.dev, mem, 0);
+        return 0;
+    }
+    heap->mem = mem;
+    heap->size = bytes;
+    heap->type_index = (uint32_t)type_index;
+    return heap;
+}
+
+SOKOL_API_IMPL void sg_destroy_aliasing_heap(void* heap_ptr) {
+    if (!heap_ptr) {
+        return;
+    }
+    _sgu_vk_heap_t* heap = (_sgu_vk_heap_t*)heap_ptr;
+    /* Sokol destroys a heap image's VkImage through the same queue, and a
+       queue item runs only after the frames that could use it. */
+    _sg_vk_delete_queue_add(_sg_vk_memory_destructor, (void*)heap->mem);
+    free(heap);
+}
+
+SOKOL_API_IMPL sg_image sg_make_aliased_image(void* heap_ptr, uint64_t offset, const sg_image_desc* desc) {
+    sg_image invalid = { SG_INVALID_ID };
+    if (!heap_ptr || !desc || !sg_aliasing_heap_supported() || _sg.cur_pass.in_pass) {
+        return invalid;
+    }
+    const _sgu_vk_heap_t* heap = (const _sgu_vk_heap_t*)heap_ptr;
+    const sg_image_desc d = sg_query_image_defaults(desc);
+    if (d.data.ptr || d.usage.write_unsealed || d.gl_texture || d.mtl_texture || d.d3d11_texture || d.wgpu_texture) {
+        return invalid;
+    }
+    sg_image result = sg_alloc_image();
+    _sg_image_t* img = _sg_lookup_image(result.id);
+    if (!img) {
+        return result;
+    }
+    _sg_image_common_init(&img->cmn, &d);
+    /* As _sg_vk_create_image: new images start with no access, layout UNDEFINED. */
+    img->vk.cur_access = _SG_VK_ACCESS_NONE;
+    img->vk.mem = 0; /* the heap owns the memory; sokol's discard must not free it */
+    sg_resource_state state = SG_RESOURCESTATE_FAILED;
+    VkImageCreateInfo ci;
+    _sgu_vk_heap_image_info(&d, &ci);
+    if (vkCreateImage(_sg.vk.dev, &ci, 0, &img->vk.img) == VK_SUCCESS) {
+        _sg_vk_set_object_label(VK_OBJECT_TYPE_IMAGE, (uint64_t)img->vk.img, d.label);
+        VkMemoryRequirements reqs;
+        vkGetImageMemoryRequirements(_sg.vk.dev, img->vk.img, &reqs);
+        const bool fits = reqs.alignment != 0 && (offset % reqs.alignment) == 0 &&
+                          offset + reqs.size <= heap->size && ((reqs.memoryTypeBits >> heap->type_index) & 1u);
+        if (fits && vkBindImageMemory(_sg.vk.dev, img->vk.img, heap->mem, (VkDeviceSize)offset) == VK_SUCCESS) {
+            state = SG_RESOURCESTATE_VALID;
+        }
+    }
+    img->slot.state = state;
+    _sg_resource_stats_inc(images.inited);
+    _SG_TRACE_ARGS(init_image, result, &d);
+    return result;
+}
+
+_SOKOL_PRIVATE bool _sgu_heap_buffer_desc_ok(const sg_buffer_desc* d) {
+    return d->size > 0 && !d->data.ptr && !d->usage.write_transient && !d->usage.write_unsealed &&
+           !d->usage.staging_buffer && !d->usage.staging_index_buffer &&
+           !d->gl_buffer && !d->mtl_buffer && !d->d3d11_buffer && !d->wgpu_buffer;
+}
+
+SOKOL_API_IMPL bool sg_memoryless_supported(void) {
+    return _sg.vk.dev != 0 &&
+           _sg_vk_mem_find_memory_type_index(0xFFFFFFFFu, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != -1;
+}
+
+SOKOL_API_IMPL sg_image sg_make_memoryless_image(const sg_image_desc* desc) {
+    sg_image invalid = { SG_INVALID_ID };
+    if (!desc || !sg_memoryless_supported() || _sg.cur_pass.in_pass) {
+        return invalid;
+    }
+    const sg_image_desc d = sg_query_image_defaults(desc);
+    const bool attachment = d.usage.color_attachment || d.usage.depth_stencil_attachment;
+    if (!attachment || d.usage.storage_image || d.usage.resolve_attachment || d.data.ptr || d.gl_texture ||
+        d.mtl_texture || d.d3d11_texture || d.wgpu_texture) {
+        return invalid;
+    }
+    sg_image result = sg_alloc_image();
+    _sg_image_t* img = _sg_lookup_image(result.id);
+    if (!img) {
+        return result;
+    }
+    _sg_image_common_init(&img->cmn, &d);
+    img->vk.cur_access = _SG_VK_ACCESS_NONE;
+    img->vk.mem = 0;
+    sg_resource_state state = SG_RESOURCESTATE_FAILED;
+    VkImageCreateInfo ci;
+    _sgu_vk_heap_image_info(&d, &ci);
+    /* Transient images may only be attachments, so drop every other usage. */
+    ci.usage = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+               (d.usage.depth_stencil_attachment ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (vkCreateImage(_sg.vk.dev, &ci, 0, &img->vk.img) == VK_SUCCESS) {
+        _sg_vk_set_object_label(VK_OBJECT_TYPE_IMAGE, (uint64_t)img->vk.img, d.label);
+        VkMemoryRequirements reqs;
+        vkGetImageMemoryRequirements(_sg.vk.dev, img->vk.img, &reqs);
+        const int type_index =
+            _sg_vk_mem_find_memory_type_index(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+        if (-1 != type_index) {
+            _SG_STRUCT(VkMemoryAllocateInfo, alloc_info);
+            alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            alloc_info.allocationSize = reqs.size;
+            alloc_info.memoryTypeIndex = (uint32_t)type_index;
+            /* Sokol's image discard frees img->vk.mem through its delete queue. */
+            if (vkAllocateMemory(_sg.vk.dev, &alloc_info, 0, &img->vk.mem) == VK_SUCCESS) {
+                if (vkBindImageMemory(_sg.vk.dev, img->vk.img, img->vk.mem, 0) == VK_SUCCESS) {
+                    state = SG_RESOURCESTATE_VALID;
+                }
+            }
+        }
+    }
+    img->slot.state = state;
+    _sg_resource_stats_inc(images.inited);
+    _SG_TRACE_ARGS(init_image, result, &d);
+    return result;
+}
+
+SOKOL_API_IMPL bool sg_aliasing_heap_buffer_footprint(const sg_buffer_desc* desc, uint64_t* size, uint64_t* align) {
+    if (!desc || !size || !align || !sg_aliasing_heap_supported()) {
+        return false;
+    }
+    const sg_buffer_desc d = sg_query_buffer_defaults(desc);
+    if (!_sgu_heap_buffer_desc_ok(&d)) {
+        return false;
+    }
+    _SG_STRUCT(VkBufferCreateInfo, ci);
+    ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    ci.size = (VkDeviceSize)d.size;
+    ci.usage = _sg_vk_buffer_usage(&d.usage);
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer probe = 0;
+    if (vkCreateBuffer(_sg.vk.dev, &ci, 0, &probe) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements reqs;
+    vkGetBufferMemoryRequirements(_sg.vk.dev, probe, &reqs);
+    vkDestroyBuffer(_sg.vk.dev, probe, 0);
+    _sgu_vk_heap_type_bits &= reqs.memoryTypeBits;
+    *size = (uint64_t)reqs.size;
+    *align = (uint64_t)reqs.alignment;
+    return reqs.size > 0;
+}
+
+SOKOL_API_IMPL sg_buffer sg_make_aliased_buffer(void* heap_ptr, uint64_t offset, const sg_buffer_desc* desc) {
+    sg_buffer invalid = { SG_INVALID_ID };
+    if (!heap_ptr || !desc || !sg_aliasing_heap_supported() || _sg.cur_pass.in_pass) {
+        return invalid;
+    }
+    const _sgu_vk_heap_t* heap = (const _sgu_vk_heap_t*)heap_ptr;
+    const sg_buffer_desc d = sg_query_buffer_defaults(desc);
+    if (!_sgu_heap_buffer_desc_ok(&d)) {
+        return invalid;
+    }
+    sg_buffer result = sg_alloc_buffer();
+    _sg_buffer_t* buf = _sg_lookup_buffer(result.id);
+    if (!buf) {
+        return result;
+    }
+    _sg_buffer_common_init(&buf->cmn, &d);
+    buf->vk.cur_access = _sg_vk_default_buffer_access_mask(buf);
+    buf->vk.mem = 0; /* the heap owns the memory; sokol's discard must not free it */
+    sg_resource_state state = SG_RESOURCESTATE_FAILED;
+    _SG_STRUCT(VkBufferCreateInfo, ci);
+    ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    ci.size = (VkDeviceSize)buf->cmn.size;
+    ci.usage = _sg_vk_buffer_usage(&buf->cmn.usage);
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(_sg.vk.dev, &ci, 0, &buf->vk.buf) == VK_SUCCESS) {
+        _sg_vk_set_object_label(VK_OBJECT_TYPE_BUFFER, (uint64_t)buf->vk.buf, d.label);
+        VkMemoryRequirements reqs;
+        vkGetBufferMemoryRequirements(_sg.vk.dev, buf->vk.buf, &reqs);
+        const bool fits = reqs.alignment != 0 && (offset % reqs.alignment) == 0 &&
+                          offset + reqs.size <= heap->size && ((reqs.memoryTypeBits >> heap->type_index) & 1u);
+        if (fits && vkBindBufferMemory(_sg.vk.dev, buf->vk.buf, heap->mem, (VkDeviceSize)offset) == VK_SUCCESS) {
+            state = SG_RESOURCESTATE_VALID;
+            if (buf->cmn.usage.storage_buffer) {
+                _SG_STRUCT(VkBufferDeviceAddressInfo, addr_info);
+                addr_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                addr_info.buffer = buf->vk.buf;
+                buf->vk.dev_addr = vkGetBufferDeviceAddress(_sg.vk.dev, &addr_info);
+            }
+        }
+    }
+    buf->slot.state = state;
+    _sg_resource_stats_inc(buffers.inited);
+    _SG_TRACE_ARGS(init_buffer, result, &d);
+    return result;
+}
+#else
+SOKOL_API_IMPL bool sg_memoryless_supported(void) { return false; }
+SOKOL_API_IMPL sg_image sg_make_memoryless_image(const sg_image_desc* desc) {
+    sg_image invalid = { SG_INVALID_ID };
+    (void)desc;
+    return invalid;
+}
+SOKOL_API_IMPL bool sg_aliasing_heap_supported(void) { return false; }
+SOKOL_API_IMPL bool sg_aliasing_heap_footprint(const sg_image_desc* desc, uint64_t* size, uint64_t* align) {
+    (void)desc; (void)size; (void)align;
+    return false;
+}
+SOKOL_API_IMPL void* sg_make_aliasing_heap(uint64_t bytes, const char* label) { (void)bytes; (void)label; return 0; }
+SOKOL_API_IMPL void sg_destroy_aliasing_heap(void* heap) { (void)heap; }
+SOKOL_API_IMPL sg_image sg_make_aliased_image(void* heap, uint64_t offset, const sg_image_desc* desc) {
+    sg_image invalid = { SG_INVALID_ID };
+    (void)heap; (void)offset; (void)desc;
+    return invalid;
+}
+SOKOL_API_IMPL bool sg_aliasing_heap_buffer_footprint(const sg_buffer_desc* desc, uint64_t* size, uint64_t* align) {
+    (void)desc; (void)size; (void)align;
+    return false;
+}
+SOKOL_API_IMPL sg_buffer sg_make_aliased_buffer(void* heap, uint64_t offset, const sg_buffer_desc* desc) {
+    sg_buffer invalid = { SG_INVALID_ID };
+    (void)heap; (void)offset; (void)desc;
+    return invalid;
+}
+#endif
+
+SOKOL_API_IMPL void sg_aliasing_heap_sync_open_pass(void) {
+    #if defined(SOKOL_METAL)
+    if (!sg_isvalid() || !_sg.cur_pass.in_pass) {
+        return;
+    }
+    id enc = _sg.cur_pass.is_compute ? (id)_sg.mtl.compute_cmd_encoder : (id)_sg.mtl.render_cmd_encoder;
+    _sgu_mtl_heap_apply_pending(enc);
+    #endif
+}
 
 #ifdef _MSC_VER
 #pragma warning(pop)
