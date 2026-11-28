@@ -40,6 +40,14 @@ extern "C" {
    outside a render pass; inside a compute pass it orders dispatches. */
 SOKOL_GFX_UTILS_API_DECL void sg_indirect_barrier(void);
 
+/* Returns true when the active backend runs GPU-count indirect draws natively. */
+SOKOL_GFX_UTILS_API_DECL bool sg_multi_draw_indirect_count_supported(void);
+
+/* Submits up to max_draws indirect draws starting at args_offset, reading the
+   draw count from count_buf at count_offset. Zero stride selects the packed
+   command struct size. Callers must zero unused trailing slots. */
+SOKOL_GFX_UTILS_API_DECL void sg_draw_indirect_count(sg_buffer args_buf, int args_offset, sg_buffer count_buf, int count_offset, int max_draws, int stride);
+
 /*
     sg_readback_request
     Create a request to read back the pixels of an image.
@@ -73,6 +81,21 @@ SOKOL_GFX_UTILS_API_DECL void sg_readback_copy_data(void* request, void* out_pix
     Frees the resources associated with a readback request.
 */
 SOKOL_GFX_UTILS_API_DECL void sg_readback_destroy(void* request);
+
+/* Queues an async copy of [offset, offset + size) from a buffer outside passes. */
+SOKOL_GFX_UTILS_API_DECL void* sg_buffer_readback_request(sg_buffer buf, int offset, int size);
+
+/* Returns true once the queued buffer copy finishes on the GPU. */
+SOKOL_GFX_UTILS_API_DECL bool sg_buffer_readback_is_ready(void* request);
+
+/* Waits until the queued buffer copy finishes on the GPU. */
+SOKOL_GFX_UTILS_API_DECL void sg_buffer_readback_wait(void* request);
+
+/* Copies readback bytes into out_data after the request is ready. */
+SOKOL_GFX_UTILS_API_DECL void sg_buffer_readback_copy_data(void* request, void* out_data);
+
+/* Frees the buffer readback request and its staging resources. */
+SOKOL_GFX_UTILS_API_DECL void sg_buffer_readback_destroy(void* request);
 
 /*
     Asynchronous GPU durations for labeled sg_pass bodies, plus a "Frame"
@@ -1468,6 +1491,130 @@ SOKOL_API_IMPL void sg_indirect_barrier(void) {
     #elif defined(_SOKOL_GL_HAS_COMPUTE)
     glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
     #endif
+}
+
+#if defined(SOKOL_VULKAN)
+static struct {
+    bool init;
+    VkPhysicalDevice phys_dev;
+    VkDevice device;
+    bool supported;
+    PFN_vkCmdDrawIndirectCount cmd_draw;
+    PFN_vkCmdDrawIndexedIndirectCount cmd_draw_indexed;
+} _sgu_vk_draw_indirect_count_state;
+
+_SOKOL_PRIVATE void _sgu_vk_draw_indirect_count_query(void) {
+    if (!_sg.vk.valid || !_sg.vk.dev || !_sg.vk.phys_dev) {
+        return;
+    }
+    if (_sgu_vk_draw_indirect_count_state.init &&
+        _sgu_vk_draw_indirect_count_state.phys_dev == _sg.vk.phys_dev &&
+        _sgu_vk_draw_indirect_count_state.device == _sg.vk.dev) {
+        return;
+    }
+    memset(&_sgu_vk_draw_indirect_count_state, 0, sizeof(_sgu_vk_draw_indirect_count_state));
+    _sgu_vk_draw_indirect_count_state.init = true;
+    _sgu_vk_draw_indirect_count_state.phys_dev = _sg.vk.phys_dev;
+    _sgu_vk_draw_indirect_count_state.device = _sg.vk.dev;
+
+    _SG_STRUCT(VkPhysicalDeviceVulkan12Features, v12_feat);
+    v12_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    _SG_STRUCT(VkPhysicalDeviceFeatures2, feat);
+    feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    feat.pNext = &v12_feat;
+    vkGetPhysicalDeviceFeatures2(_sg.vk.phys_dev, &feat);
+    if (!feat.features.multiDrawIndirect || !v12_feat.drawIndirectCount) {
+        return;
+    }
+    _sgu_vk_draw_indirect_count_state.cmd_draw =
+        (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(_sg.vk.dev, "vkCmdDrawIndirectCount");
+    _sgu_vk_draw_indirect_count_state.cmd_draw_indexed =
+        (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(_sg.vk.dev, "vkCmdDrawIndexedIndirectCount");
+    _sgu_vk_draw_indirect_count_state.supported =
+        _sgu_vk_draw_indirect_count_state.cmd_draw != NULL &&
+        _sgu_vk_draw_indirect_count_state.cmd_draw_indexed != NULL;
+}
+#endif
+
+SOKOL_API_IMPL bool sg_multi_draw_indirect_count_supported(void) {
+#if defined(SOKOL_VULKAN)
+    if (!sg_isvalid() || _sg.vk.dev == 0) {
+        return false;
+    }
+    _sgu_vk_draw_indirect_count_query();
+    return _sgu_vk_draw_indirect_count_state.supported;
+#else
+    return false;
+#endif
+}
+
+SOKOL_API_IMPL void sg_draw_indirect_count(sg_buffer args_buf, int args_offset, sg_buffer count_buf, int count_offset, int max_draws, int stride) {
+    if (!sg_isvalid() || !_sg.cur_pass.in_pass || _sg.cur_pass.is_compute || !_sg.cur_pass.valid ||
+        _sg_skipdraw_any() || max_draws <= 0) {
+        return;
+    }
+    _sg_buffer_t* args_ptr = _sg_lookup_buffer(args_buf.id);
+    _sg_buffer_t* count_ptr = _sg_lookup_buffer(count_buf.id);
+    if (!args_ptr || args_ptr->slot.state != SG_RESOURCESTATE_VALID || !args_ptr->cmn.usage.indirect_buffer ||
+        !count_ptr || count_ptr->slot.state != SG_RESOURCESTATE_VALID || !count_ptr->cmn.usage.indirect_buffer) {
+        return;
+    }
+    if (args_offset < 0 || (args_offset & 3) != 0 || count_offset < 0 || (count_offset & 3) != 0) {
+        return;
+    }
+    if ((size_t)count_offset + 4 > (size_t)count_ptr->cmn.size) {
+        return;
+    }
+    const int min_stride = _sg.use_indexed_draw
+        ? (int)sizeof(sg_draw_indirect_indexed_args)
+        : (int)sizeof(sg_draw_indirect_args);
+    if (stride <= 0) {
+        stride = min_stride;
+    }
+    if (stride < min_stride || (stride & 3) != 0) {
+        return;
+    }
+    if ((size_t)args_offset + (size_t)min_stride > (size_t)args_ptr->cmn.size ||
+        (size_t)(max_draws - 1) > ((size_t)args_ptr->cmn.size - (size_t)args_offset - (size_t)min_stride) / (size_t)stride) {
+        return;
+    }
+
+#if defined(SOKOL_VULKAN)
+    if (sg_multi_draw_indirect_count_supported()) {
+        VkCommandBuffer cmd_buf = _sg.vk.frame.cmd_buf;
+        if (!cmd_buf) {
+            return;
+        }
+        if (_sg.vk.uniforms.dirty && !_sg_vk_bind_uniform_descriptor_set(cmd_buf)) {
+            return;
+        }
+        if (_sg.use_indexed_draw) {
+            _sgu_vk_draw_indirect_count_state.cmd_draw_indexed(
+                cmd_buf,
+                args_ptr->vk.buf,
+                (VkDeviceSize)(size_t)args_offset,
+                count_ptr->vk.buf,
+                (VkDeviceSize)(size_t)count_offset,
+                (uint32_t)max_draws,
+                (uint32_t)stride);
+        } else {
+            _sgu_vk_draw_indirect_count_state.cmd_draw(
+                cmd_buf,
+                args_ptr->vk.buf,
+                (VkDeviceSize)(size_t)args_offset,
+                count_ptr->vk.buf,
+                (VkDeviceSize)(size_t)count_offset,
+                (uint32_t)max_draws,
+                (uint32_t)stride);
+        }
+        _sg_stats_inc(num_draw_indirect);
+        return;
+    }
+#endif
+
+    for (int i = 0; i < max_draws; ++i) {
+        sg_draw_indirect(args_buf, args_offset + i * stride);
+    }
 }
 
 _SOKOL_PRIVATE bool _sgu_skip_draw(void) {
@@ -2943,9 +3090,19 @@ _SOKOL_PRIVATE void _sgu_d3d11_readback_destroy(void* request) {
 #endif /* SOKOL_D3D11 */
 
 /*--- Public API Implementation ----------------------------------------------*/
+#if defined(SOKOL_VULKAN)
+_SOKOL_PRIVATE void* _sgu_vk_readback_request(sg_image img);
+_SOKOL_PRIVATE bool _sgu_vk_readback_is_ready(void* request);
+_SOKOL_PRIVATE void _sgu_vk_readback_wait(void* request);
+_SOKOL_PRIVATE void _sgu_vk_readback_copy_data(void* request, void* out_pixels);
+_SOKOL_PRIVATE void _sgu_vk_readback_destroy(void* request);
+#endif
+
 SOKOL_API_IMPL void* sg_readback_request(sg_image img) {
 #if defined(SOKOL_METAL)
     return _sgu_mtl_readback_request(img);
+#elif defined(SOKOL_VULKAN)
+    return _sgu_vk_readback_request(img);
 #elif defined(_SOKOL_ANY_GL)
     return _sgu_gl_readback_request(img);
 #elif defined(SOKOL_D3D11)
@@ -2960,6 +3117,8 @@ SOKOL_API_IMPL bool sg_readback_is_ready(void* request) {
     if (!request) return false;
 #if defined(SOKOL_METAL)
     return _sgu_mtl_readback_is_ready(request);
+#elif defined(SOKOL_VULKAN)
+    return _sgu_vk_readback_is_ready(request);
 #elif defined(_SOKOL_ANY_GL)
     return _sgu_gl_readback_is_ready(request);
 #elif defined(SOKOL_D3D11)
@@ -2973,6 +3132,8 @@ SOKOL_API_IMPL void sg_readback_wait(void* request) {
     if (!request) return;
 #if defined(SOKOL_METAL)
     _sgu_mtl_readback_wait(request);
+#elif defined(SOKOL_VULKAN)
+    _sgu_vk_readback_wait(request);
 #elif defined(_SOKOL_ANY_GL)
     _sgu_gl_readback_wait(request);
 #elif defined(SOKOL_D3D11)
@@ -2984,6 +3145,8 @@ SOKOL_API_IMPL void sg_readback_copy_data(void* request, void* out_pixels) {
     if (!request || !out_pixels) return;
 #if defined(SOKOL_METAL)
     _sgu_mtl_readback_copy_data(request, out_pixels);
+#elif defined(SOKOL_VULKAN)
+    _sgu_vk_readback_copy_data(request, out_pixels);
 #elif defined(_SOKOL_ANY_GL)
     _sgu_gl_readback_copy_data(request, out_pixels);
 #elif defined(SOKOL_D3D11)
@@ -2995,6 +3158,8 @@ SOKOL_API_IMPL void sg_readback_destroy(void* request) {
     if (!request) return;
 #if defined(SOKOL_METAL)
     _sgu_mtl_readback_destroy(request);
+#elif defined(SOKOL_VULKAN)
+    _sgu_vk_readback_destroy(request);
 #elif defined(_SOKOL_ANY_GL)
     _sgu_gl_readback_destroy(request);
 #elif defined(SOKOL_D3D11)
@@ -3207,6 +3372,203 @@ _SOKOL_PRIVATE void _sgu_vk_completion_destroy(_sgu_vk_completion_t* marker) {
     if (marker->fence) vkDestroyFence(marker->device, marker->fence, NULL);
     memset(marker, 0, sizeof(*marker));
 }
+
+typedef struct {
+    VkDevice device;
+    VkBuffer staging_buf;
+    VkDeviceMemory staging_mem;
+    VkDeviceSize size;
+    uint64_t submit_frame;
+    bool fence_submitted;
+    _sgu_vk_completion_t completion;
+} _sgu_vk_readback_state_t;
+
+_SOKOL_PRIVATE bool _sgu_vk_readback_alloc(_sgu_vk_readback_state_t* req, VkDeviceSize size) {
+    memset(req, 0, sizeof(*req));
+    req->device = _sg.vk.dev;
+    req->size = size;
+    req->submit_frame = _sg.frame_index;
+
+    _SG_STRUCT(VkBufferCreateInfo, buf_info);
+    buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buf_info.size = size;
+    buf_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(req->device, &buf_info, NULL, &req->staging_buf) != VK_SUCCESS || !req->staging_buf) {
+        return false;
+    }
+
+    VkMemoryRequirements mem_reqs;
+    vkGetBufferMemoryRequirements(req->device, req->staging_buf, &mem_reqs);
+    const int mem_type = _sg_vk_mem_find_memory_type_index(
+        mem_reqs.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mem_type < 0) {
+        vkDestroyBuffer(req->device, req->staging_buf, NULL);
+        req->staging_buf = VK_NULL_HANDLE;
+        return false;
+    }
+
+    _SG_STRUCT(VkMemoryAllocateInfo, alloc_info);
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = mem_reqs.size;
+    alloc_info.memoryTypeIndex = (uint32_t)mem_type;
+    if (vkAllocateMemory(req->device, &alloc_info, NULL, &req->staging_mem) != VK_SUCCESS || !req->staging_mem) {
+        vkDestroyBuffer(req->device, req->staging_buf, NULL);
+        req->staging_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(req->device, req->staging_buf, req->staging_mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(req->device, req->staging_mem, NULL);
+        vkDestroyBuffer(req->device, req->staging_buf, NULL);
+        req->staging_mem = VK_NULL_HANDLE;
+        req->staging_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+_SOKOL_PRIVATE void _sgu_vk_readback_host_barrier(VkCommandBuffer cmd_buf, VkBuffer staging_buf, VkDeviceSize size) {
+    _SG_STRUCT(VkBufferMemoryBarrier2, barrier);
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = staging_buf;
+    barrier.offset = 0;
+    barrier.size = size;
+    _SG_STRUCT(VkDependencyInfo, dep_info);
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.bufferMemoryBarrierCount = 1;
+    dep_info.pBufferMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd_buf, &dep_info);
+}
+
+_SOKOL_PRIVATE void* _sgu_vk_readback_request(sg_image img) {
+    if (!sg_isvalid() || !_sg.vk.valid || !_sg.vk.dev || _sg.cur_pass.in_pass) {
+        return NULL;
+    }
+    _sg_image_t* img_ptr = _sg_lookup_image(img.id);
+    if (!img_ptr || img_ptr->slot.state != SG_RESOURCESTATE_VALID || !img_ptr->vk.img) {
+        return NULL;
+    }
+    const int width = img_ptr->cmn.width;
+    const int height = img_ptr->cmn.height;
+    if (width <= 0 || height <= 0 || _sg_is_depth_or_depth_stencil_format(img_ptr->cmn.pixel_format)) {
+        return NULL;
+    }
+    _sg_vk_acquire_frame_command_buffers();
+    VkCommandBuffer cmd_buf = _sg.vk.frame.cmd_buf;
+    if (!cmd_buf) {
+        return NULL;
+    }
+    const VkDeviceSize buffer_size = (VkDeviceSize)(size_t)width * (size_t)height * 4;
+    _sgu_vk_readback_state_t* req = (_sgu_vk_readback_state_t*)malloc(sizeof(_sgu_vk_readback_state_t));
+    if (!req) {
+        return NULL;
+    }
+    if (!_sgu_vk_readback_alloc(req, buffer_size)) {
+        free(req);
+        return NULL;
+    }
+    _sg_vk_image_barrier(cmd_buf, img_ptr, _SG_VK_ACCESS_COPY_SRC);
+    VkBufferImageCopy region;
+    memset(&region, 0, sizeof(region));
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = (uint32_t)width;
+    region.imageExtent.height = (uint32_t)height;
+    region.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(cmd_buf, img_ptr->vk.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, req->staging_buf, 1, &region);
+    _sgu_vk_readback_host_barrier(cmd_buf, req->staging_buf, buffer_size);
+    _sg_vk_image_barrier(cmd_buf, img_ptr, _sg_vk_default_image_access_mask(img_ptr));
+    return (void*)req;
+}
+
+_SOKOL_PRIVATE void* _sgu_vk_buffer_readback_request(_sg_buffer_t* buf_ptr, int offset, int size) {
+    if (!_sg.vk.valid || !_sg.vk.dev || !buf_ptr->vk.buf) {
+        return NULL;
+    }
+    _sg_vk_acquire_frame_command_buffers();
+    VkCommandBuffer cmd_buf = _sg.vk.frame.cmd_buf;
+    if (!cmd_buf) {
+        return NULL;
+    }
+    const VkDeviceSize copy_size = (VkDeviceSize)(size_t)size;
+    _sgu_vk_readback_state_t* req = (_sgu_vk_readback_state_t*)malloc(sizeof(_sgu_vk_readback_state_t));
+    if (!req) {
+        return NULL;
+    }
+    if (!_sgu_vk_readback_alloc(req, copy_size)) {
+        free(req);
+        return NULL;
+    }
+    _sg_vk_buffer_barrier(cmd_buf, buf_ptr, _SG_VK_ACCESS_COPY_SRC);
+    VkBufferCopy region;
+    region.srcOffset = (VkDeviceSize)(size_t)offset;
+    region.dstOffset = 0;
+    region.size = copy_size;
+    vkCmdCopyBuffer(cmd_buf, buf_ptr->vk.buf, req->staging_buf, 1, &region);
+    _sgu_vk_readback_host_barrier(cmd_buf, req->staging_buf, copy_size);
+    _sg_vk_buffer_barrier(cmd_buf, buf_ptr, _sg_vk_default_buffer_access_mask(buf_ptr));
+    return (void*)req;
+}
+
+_SOKOL_PRIVATE bool _sgu_vk_readback_is_ready(void* request) {
+    _sgu_vk_readback_state_t* req = (_sgu_vk_readback_state_t*)request;
+    if (!req->fence_submitted) {
+        if (_sg.frame_index == req->submit_frame) {
+            return false;
+        }
+        _sgu_vk_completion_make(&req->completion);
+        req->fence_submitted = true;
+    }
+    return _sgu_vk_completion_poll(&req->completion) == SG_SUBMISSION_COMPLETE;
+}
+
+_SOKOL_PRIVATE void _sgu_vk_readback_wait(void* request) {
+    _sgu_vk_readback_state_t* req = (_sgu_vk_readback_state_t*)request;
+    if (_sg.frame_index == req->submit_frame && !req->fence_submitted) {
+        sg_flush_commands();
+    }
+    if (!req->fence_submitted) {
+        _sgu_vk_completion_make(&req->completion);
+        req->fence_submitted = true;
+    }
+    if (req->completion.fence) {
+        vkWaitForFences(req->completion.device, 1, &req->completion.fence, VK_TRUE,
+            (uint64_t)GFX_READBACK_TIMEOUT_MS * 1000000ULL);
+    }
+}
+
+_SOKOL_PRIVATE void _sgu_vk_readback_copy_data(void* request, void* out_pixels) {
+    _sgu_vk_readback_state_t* req = (_sgu_vk_readback_state_t*)request;
+    void* mapped = NULL;
+    if (vkMapMemory(req->device, req->staging_mem, 0, req->size, 0, &mapped) == VK_SUCCESS && mapped) {
+        memcpy(out_pixels, mapped, (size_t)req->size);
+        vkUnmapMemory(req->device, req->staging_mem);
+    }
+}
+
+_SOKOL_PRIVATE void _sgu_vk_readback_destroy(void* request) {
+    _sgu_vk_readback_state_t* req = (_sgu_vk_readback_state_t*)request;
+    const bool completed = req->fence_submitted &&
+        _sgu_vk_completion_poll(&req->completion) == SG_SUBMISSION_COMPLETE;
+    if (req->fence_submitted) {
+        _sgu_vk_completion_destroy(&req->completion);
+    }
+    if (completed) {
+        if (req->staging_buf) vkDestroyBuffer(req->device, req->staging_buf, NULL);
+        if (req->staging_mem) vkFreeMemory(req->device, req->staging_mem, NULL);
+    } else if (_sg.vk.valid && _sg.vk.dev) {
+        if (req->staging_buf) _sg_vk_delete_queue_add(_sg_vk_buffer_destructor, (void*)req->staging_buf);
+        if (req->staging_mem) _sg_vk_delete_queue_add(_sg_vk_memory_destructor, (void*)req->staging_mem);
+    }
+    free(req);
+}
 #endif
 
 /* One marker covers commands already issued on Sokol's immediate context.
@@ -3347,6 +3709,364 @@ _SOKOL_PRIVATE void _sgu_gl_completion_destroy(_sgu_gl_completion_t* marker) {
     marker->sync = 0;
 }
 #endif
+
+/*--- Buffer Readback --------------------------------------------------------*/
+#if defined(SOKOL_METAL)
+typedef struct {
+    void* buffer;
+    void* cmd_buffer;
+    int size;
+} _sgu_mtl_buffer_readback_request_t;
+
+_SOKOL_PRIVATE void* _sgu_mtl_buffer_readback_request(_sg_buffer_t* buf_ptr, int offset, int size) {
+    int slot = buf_ptr->cmn.active_slot;
+    int mtl_id = buf_ptr->mtl.buf[slot];
+    if (mtl_id == _SG_MTL_INVALID_SLOT_INDEX) {
+        return NULL;
+    }
+    id<MTLBuffer> src_buf = (id<MTLBuffer>)_sg.mtl.idpool.pool[(NSUInteger)mtl_id];
+    if (!src_buf) {
+        return NULL;
+    }
+    id<MTLBuffer> staging = [_sg.mtl.device newBufferWithLength:(NSUInteger)size options:MTLResourceStorageModeShared];
+    if (!staging) {
+        return NULL;
+    }
+    _sg_mtl_acquire_cmd_buffer();
+    if (nil == _sg.mtl.cmd_buffer) {
+#if !__has_feature(objc_arc)
+        [staging release];
+#endif
+        return NULL;
+    }
+    _sg_mtl_acquire_blit_cmd_encoder();
+    if (nil == _sg.mtl.blit_cmd_encoder) {
+#if !__has_feature(objc_arc)
+        [staging release];
+#endif
+        return NULL;
+    }
+    _sg_mtl_commit_buffer_write_range(buf_ptr);
+    [_sg.mtl.blit_cmd_encoder copyFromBuffer:src_buf
+                                sourceOffset:(NSUInteger)offset
+                                    toBuffer:staging
+                           destinationOffset:0
+                                        size:(NSUInteger)size];
+
+    _sgu_mtl_buffer_readback_request_t* req =
+        (_sgu_mtl_buffer_readback_request_t*)malloc(sizeof(_sgu_mtl_buffer_readback_request_t));
+    if (!req) {
+#if !__has_feature(objc_arc)
+        [staging release];
+#endif
+        return NULL;
+    }
+#if __has_feature(objc_arc)
+    req->buffer = (__bridge_retained void*)staging;
+    req->cmd_buffer = (__bridge_retained void*)_sg.mtl.cmd_buffer;
+#else
+    req->buffer = (void*)staging;
+    req->cmd_buffer = (void*)[_sg.mtl.cmd_buffer retain];
+#endif
+    req->size = size;
+    return (void*)req;
+}
+
+_SOKOL_PRIVATE bool _sgu_mtl_buffer_readback_is_ready(void* request) {
+    _sgu_mtl_buffer_readback_request_t* req = (_sgu_mtl_buffer_readback_request_t*)request;
+#if __has_feature(objc_arc)
+    id<MTLCommandBuffer> cmd_buffer = (__bridge id<MTLCommandBuffer>)req->cmd_buffer;
+#else
+    id<MTLCommandBuffer> cmd_buffer = (id<MTLCommandBuffer>)req->cmd_buffer;
+#endif
+    return [cmd_buffer status] == MTLCommandBufferStatusCompleted;
+}
+
+_SOKOL_PRIVATE void _sgu_mtl_buffer_readback_wait(void* request) {
+    _sgu_mtl_buffer_readback_request_t* req = (_sgu_mtl_buffer_readback_request_t*)request;
+#if __has_feature(objc_arc)
+    id<MTLCommandBuffer> cmd_buffer = (__bridge id<MTLCommandBuffer>)req->cmd_buffer;
+#else
+    id<MTLCommandBuffer> cmd_buffer = (id<MTLCommandBuffer>)req->cmd_buffer;
+#endif
+    if (cmd_buffer) {
+        if ([cmd_buffer status] < MTLCommandBufferStatusCommitted) {
+            sg_flush_commands();
+        }
+        [cmd_buffer waitUntilCompleted];
+    }
+}
+
+_SOKOL_PRIVATE void _sgu_mtl_buffer_readback_copy_data(void* request, void* out_data) {
+    _sgu_mtl_buffer_readback_request_t* req = (_sgu_mtl_buffer_readback_request_t*)request;
+#if __has_feature(objc_arc)
+    id<MTLBuffer> staging = (__bridge id<MTLBuffer>)req->buffer;
+#else
+    id<MTLBuffer> staging = (id<MTLBuffer>)req->buffer;
+#endif
+    memcpy(out_data, [staging contents], (size_t)req->size);
+}
+
+_SOKOL_PRIVATE void _sgu_mtl_buffer_readback_destroy(void* request) {
+    _sgu_mtl_buffer_readback_request_t* req = (_sgu_mtl_buffer_readback_request_t*)request;
+#if __has_feature(objc_arc)
+    if (req->buffer) CFRelease((CFTypeRef)req->buffer);
+    if (req->cmd_buffer) CFRelease((CFTypeRef)req->cmd_buffer);
+#else
+    [(id<MTLBuffer>)req->buffer release];
+    [(id<MTLCommandBuffer>)req->cmd_buffer release];
+#endif
+    free(req);
+}
+#elif defined(SOKOL_D3D11)
+typedef struct {
+    ID3D11Buffer* staging_buf;
+    int size;
+} _sgu_d3d11_buffer_readback_request_t;
+
+_SOKOL_PRIVATE void* _sgu_d3d11_buffer_readback_request(_sg_buffer_t* buf_ptr, int offset, int size) {
+    ID3D11Device* dev = _sg.d3d11.dev;
+    ID3D11DeviceContext* ctx = _sg.d3d11.ctx;
+    ID3D11Buffer* src_buf = buf_ptr->d3d11.buf;
+    if (!dev || !ctx || !src_buf) {
+        return NULL;
+    }
+
+    D3D11_BUFFER_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.ByteWidth = (UINT)size;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    ID3D11Buffer* staging_buf = NULL;
+    HRESULT hr = _sg_d3d11_CreateBuffer(dev, &desc, NULL, &staging_buf);
+    if (FAILED(hr) || !staging_buf) {
+        return NULL;
+    }
+
+    D3D11_BOX src_box;
+    memset(&src_box, 0, sizeof(src_box));
+    src_box.left = (UINT)offset;
+    src_box.right = (UINT)(offset + size);
+    src_box.top = 0;
+    src_box.bottom = 1;
+    src_box.front = 0;
+    src_box.back = 1;
+    _sg_d3d11_CopySubresourceRegion(ctx, (ID3D11Resource*)staging_buf, 0, 0, 0, 0,
+        (ID3D11Resource*)src_buf, 0, &src_box);
+
+    _sgu_d3d11_buffer_readback_request_t* req =
+        (_sgu_d3d11_buffer_readback_request_t*)malloc(sizeof(_sgu_d3d11_buffer_readback_request_t));
+    if (!req) {
+        _sg_d3d11_Release(staging_buf);
+        return NULL;
+    }
+    req->staging_buf = staging_buf;
+    req->size = size;
+    return (void*)req;
+}
+
+_SOKOL_PRIVATE bool _sgu_d3d11_buffer_readback_is_ready(void* request) {
+    _sgu_d3d11_buffer_readback_request_t* req = (_sgu_d3d11_buffer_readback_request_t*)request;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    HRESULT hr = _sg_d3d11_Map(_sg.d3d11.ctx, (ID3D11Resource*)req->staging_buf, 0, D3D11_MAP_READ,
+        D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (hr == S_OK) {
+        _sg_d3d11_Unmap(_sg.d3d11.ctx, (ID3D11Resource*)req->staging_buf, 0);
+        return true;
+    }
+    return false;
+}
+
+_SOKOL_PRIVATE void _sgu_d3d11_buffer_readback_wait(void* request) {
+    _sgu_d3d11_buffer_readback_request_t* req = (_sgu_d3d11_buffer_readback_request_t*)request;
+    int timeout_ms = GFX_READBACK_TIMEOUT_MS;
+    while (timeout_ms > 0) {
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        HRESULT hr = _sg_d3d11_Map(_sg.d3d11.ctx, (ID3D11Resource*)req->staging_buf, 0, D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (hr == S_OK) {
+            _sg_d3d11_Unmap(_sg.d3d11.ctx, (ID3D11Resource*)req->staging_buf, 0);
+            break;
+        }
+        timeout_ms--;
+    }
+}
+
+_SOKOL_PRIVATE void _sgu_d3d11_buffer_readback_copy_data(void* request, void* out_data) {
+    _sgu_d3d11_buffer_readback_request_t* req = (_sgu_d3d11_buffer_readback_request_t*)request;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(_sg_d3d11_Map(_sg.d3d11.ctx, (ID3D11Resource*)req->staging_buf, 0, D3D11_MAP_READ, 0, &mapped))) {
+        memcpy(out_data, mapped.pData, (size_t)req->size);
+        _sg_d3d11_Unmap(_sg.d3d11.ctx, (ID3D11Resource*)req->staging_buf, 0);
+    }
+}
+
+_SOKOL_PRIVATE void _sgu_d3d11_buffer_readback_destroy(void* request) {
+    _sgu_d3d11_buffer_readback_request_t* req = (_sgu_d3d11_buffer_readback_request_t*)request;
+    _sg_d3d11_Release(req->staging_buf);
+    free(req);
+}
+#elif defined(_SOKOL_ANY_GL)
+typedef struct {
+    GLuint buf;
+    _sgu_gl_sync sync;
+    int size;
+} _sgu_gl_buffer_readback_request_t;
+
+_SOKOL_PRIVATE void* _sgu_gl_buffer_readback_request(_sg_buffer_t* buf_ptr, int offset, int size) {
+    if (!_sgu_gl_completion_supported()) {
+        return NULL;
+    }
+    GLuint src_buf = buf_ptr->gl.buf[buf_ptr->cmn.active_slot];
+    if (!src_buf) {
+        return NULL;
+    }
+#if defined(_SOKOL_GL_HAS_COMPUTE)
+    if (buf_ptr->cmn.usage.storage_buffer) {
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    }
+#endif
+    GLuint staging_buf = 0;
+    glGenBuffers(1, &staging_buf);
+    if (!staging_buf) {
+        return NULL;
+    }
+    glBindBuffer(GL_COPY_READ_BUFFER, src_buf);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, staging_buf);
+    glBufferData(GL_COPY_WRITE_BUFFER, (GLsizeiptr)size, NULL, GL_STREAM_READ);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)offset, 0, (GLsizeiptr)size);
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+
+    _sgu_gl_sync sync = _sgu_gl_fence(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!sync) {
+        glDeleteBuffers(1, &staging_buf);
+        return NULL;
+    }
+
+    _sgu_gl_buffer_readback_request_t* req =
+        (_sgu_gl_buffer_readback_request_t*)malloc(sizeof(_sgu_gl_buffer_readback_request_t));
+    if (!req) {
+        _sgu_gl_delete(sync);
+        glDeleteBuffers(1, &staging_buf);
+        return NULL;
+    }
+    req->buf = staging_buf;
+    req->sync = sync;
+    req->size = size;
+    return (void*)req;
+}
+
+_SOKOL_PRIVATE bool _sgu_gl_buffer_readback_is_ready(void* request) {
+    _sgu_gl_buffer_readback_request_t* req = (_sgu_gl_buffer_readback_request_t*)request;
+    GLenum res = _sgu_gl_wait(req->sync, 0, 0);
+    return res == GL_ALREADY_SIGNALED || res == GL_CONDITION_SATISFIED;
+}
+
+_SOKOL_PRIVATE void _sgu_gl_buffer_readback_wait(void* request) {
+    _sgu_gl_buffer_readback_request_t* req = (_sgu_gl_buffer_readback_request_t*)request;
+    _sgu_gl_wait(req->sync, GL_SYNC_FLUSH_COMMANDS_BIT, (GLuint64)GFX_READBACK_TIMEOUT_MS * 1000000ULL);
+}
+
+_SOKOL_PRIVATE void _sgu_gl_buffer_readback_copy_data(void* request, void* out_data) {
+    _sgu_gl_buffer_readback_request_t* req = (_sgu_gl_buffer_readback_request_t*)request;
+    glBindBuffer(GL_COPY_WRITE_BUFFER, req->buf);
+    void* ptr = glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, (GLsizeiptr)req->size, GL_MAP_READ_BIT);
+    if (ptr) {
+        memcpy(out_data, ptr, (size_t)req->size);
+        glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+    }
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+}
+
+_SOKOL_PRIVATE void _sgu_gl_buffer_readback_destroy(void* request) {
+    _sgu_gl_buffer_readback_request_t* req = (_sgu_gl_buffer_readback_request_t*)request;
+    glDeleteBuffers(1, &req->buf);
+    _sgu_gl_delete(req->sync);
+    free(req);
+}
+#endif
+
+SOKOL_API_IMPL void* sg_buffer_readback_request(sg_buffer buf, int offset, int size) {
+    if (!sg_isvalid() || _sg.cur_pass.in_pass || offset < 0 || size <= 0) {
+        return NULL;
+    }
+    _sg_buffer_t* buf_ptr = _sg_lookup_buffer(buf.id);
+    if (!buf_ptr || buf_ptr->slot.state != SG_RESOURCESTATE_VALID) {
+        return NULL;
+    }
+    if ((size_t)offset > (size_t)buf_ptr->cmn.size || (size_t)size > (size_t)buf_ptr->cmn.size - (size_t)offset) {
+        return NULL;
+    }
+#if defined(SOKOL_METAL)
+    return _sgu_mtl_buffer_readback_request(buf_ptr, offset, size);
+#elif defined(SOKOL_VULKAN)
+    return _sgu_vk_buffer_readback_request(buf_ptr, offset, size);
+#elif defined(SOKOL_D3D11)
+    return _sgu_d3d11_buffer_readback_request(buf_ptr, offset, size);
+#elif defined(_SOKOL_ANY_GL)
+    return _sgu_gl_buffer_readback_request(buf_ptr, offset, size);
+#else
+    return NULL;
+#endif
+}
+
+SOKOL_API_IMPL bool sg_buffer_readback_is_ready(void* request) {
+    if (!request) return false;
+#if defined(SOKOL_METAL)
+    return _sgu_mtl_buffer_readback_is_ready(request);
+#elif defined(SOKOL_VULKAN)
+    return _sgu_vk_readback_is_ready(request);
+#elif defined(SOKOL_D3D11)
+    return _sgu_d3d11_buffer_readback_is_ready(request);
+#elif defined(_SOKOL_ANY_GL)
+    return _sgu_gl_buffer_readback_is_ready(request);
+#else
+    return false;
+#endif
+}
+
+SOKOL_API_IMPL void sg_buffer_readback_wait(void* request) {
+    if (!request) return;
+#if defined(SOKOL_METAL)
+    _sgu_mtl_buffer_readback_wait(request);
+#elif defined(SOKOL_VULKAN)
+    _sgu_vk_readback_wait(request);
+#elif defined(SOKOL_D3D11)
+    _sgu_d3d11_buffer_readback_wait(request);
+#elif defined(_SOKOL_ANY_GL)
+    _sgu_gl_buffer_readback_wait(request);
+#endif
+}
+
+SOKOL_API_IMPL void sg_buffer_readback_copy_data(void* request, void* out_data) {
+    if (!request || !out_data) return;
+#if defined(SOKOL_METAL)
+    _sgu_mtl_buffer_readback_copy_data(request, out_data);
+#elif defined(SOKOL_VULKAN)
+    _sgu_vk_readback_copy_data(request, out_data);
+#elif defined(SOKOL_D3D11)
+    _sgu_d3d11_buffer_readback_copy_data(request, out_data);
+#elif defined(_SOKOL_ANY_GL)
+    _sgu_gl_buffer_readback_copy_data(request, out_data);
+#endif
+}
+
+SOKOL_API_IMPL void sg_buffer_readback_destroy(void* request) {
+    if (!request) return;
+#if defined(SOKOL_METAL)
+    _sgu_mtl_buffer_readback_destroy(request);
+#elif defined(SOKOL_VULKAN)
+    _sgu_vk_readback_destroy(request);
+#elif defined(SOKOL_D3D11)
+    _sgu_d3d11_buffer_readback_destroy(request);
+#elif defined(_SOKOL_ANY_GL)
+    _sgu_gl_buffer_readback_destroy(request);
+#endif
+}
 
 /* A receipt marks work already submitted to _sg.wgpu.queue, not the current
    unfinished encoder. Call make only after sg_commit has returned. */

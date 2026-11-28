@@ -74,7 +74,7 @@ sapp_swapchain sapp_acquire_swapchain_checked(void);
 
 ### `sokol_gfx_utils.h`
 
-#### Image readback & GPU pass timings
+#### Image & buffer readback, indirect count, & GPU pass timings
 
 ```c
 void* sg_readback_request(sg_image img);
@@ -82,6 +82,15 @@ bool sg_readback_is_ready(void* request);
 void sg_readback_wait(void* request);
 void sg_readback_copy_data(void* request, void* out_pixels);
 void sg_readback_destroy(void* request);
+
+void* sg_buffer_readback_request(sg_buffer buf, int offset, int size);
+bool sg_buffer_readback_is_ready(void* request);
+void sg_buffer_readback_wait(void* request);
+void sg_buffer_readback_copy_data(void* request, void* out_data);
+void sg_buffer_readback_destroy(void* request);
+
+bool sg_multi_draw_indirect_count_supported(void);
+void sg_draw_indirect_count(sg_buffer args_buf, int args_offset, sg_buffer count_buf, int count_offset, int max_draws, int stride);
 
 #define SG_GPU_PASS_TIMING_MAX_PASSES (256)
 #define SG_GPU_PASS_TIMING_LABEL_SIZE (96)
@@ -99,7 +108,9 @@ bool sg_gpu_pass_timings_supported(void);
 int sg_gpu_pass_timings_poll(sg_gpu_pass_timing* timings, int max_timings);
 ```
 
-- Supported on Metal, Vulkan, and D3D11; requires `SOKOL_TRACE_HOOKS` defined in the implementation.
+- `sg_readback_*` and `sg_buffer_readback_*` run outside passes on Metal, Vulkan, D3D11, and GL/GLES.
+- `sg_draw_indirect_count()` uses `vkCmdDraw[Indexed]IndirectCount` on Vulkan when `sg_multi_draw_indirect_count_supported()` is true (requires `multiDrawIndirect` and `VkPhysicalDeviceVulkan12Features::drawIndirectCount` enabled on the `VkDevice`), and loops `max_draws` `sg_draw_indirect()` calls elsewhere. Callers must zero unused trailing command slots (`instance_count == 0`). Pass `stride <= 0` for tightly packed command structs.
+- GPU pass timings are supported on Metal, Vulkan, and D3D11; requires `SOKOL_TRACE_HOOKS` defined in the implementation.
 - Call setup with a valid context before installing other trace hooks, and call timing functions on Sokol's render thread.
 - `sg_gpu_pass_timings_poll()` never waits or flushes; provide space for `SG_GPU_PASS_TIMING_MAX_PASSES + 1` results. `Frame` comes first, followed by labeled passes (passes can overlap; do not sum them).
 - Call `sg_gpu_pass_timings_shutdown()` after `sg_shutdown()` has drained in-flight work, while the native device still exists.
